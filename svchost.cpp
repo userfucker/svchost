@@ -2264,6 +2264,57 @@ string GetInstalledSoftware(SOCKET reportSocket)
 }
 
 // ===== 添加/卸载开机启动项（所有系统盘）=====
+// ===== 启动项统一处理辅助（svchost / CleanRegs 两仓共用同一份实现）=====
+// 运行一条命令并等待结束，返回进程退出码；拉起失败返回 -1，超时返回 -2（并强杀子进程）
+static int RunCmdWaitExit(const wstring& cmdLine, DWORD timeoutMs)
+{
+    wstring buf = cmdLine;
+    STARTUPINFOW si = { sizeof(si) };
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(NULL, &buf[0], NULL, NULL, FALSE, CREATE_NO_WINDOW,
+        NULL, NULL, &si, &pi))
+        return -1;
+    int code = -2;
+    if (WaitForSingleObject(pi.hProcess, timeoutMs) == WAIT_OBJECT_0) {
+        DWORD ec = 0;
+        if (GetExitCodeProcess(pi.hProcess, &ec)) code = (int)ec;
+    }
+    else {
+        TerminateProcess(pi.hProcess, (UINT)-2);
+        WaitForSingleObject(pi.hProcess, 3000);
+    }
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return code;
+}
+
+// 计划任务 OneDriveSetup 当前是否存在（以计划任务服务的查询结果为准：退出码 0 = 存在）
+static bool StartupTaskExists()
+{
+    int rc = RunCmdWaitExit(L"cmd.exe /c schtasks /query /tn \"OneDriveSetup\"", 15000);
+    return rc == 0;
+}
+
+// HKLM Run 键里 OneDriveSetup 值当前是否存在（64 位视图）
+static bool StartupRunValueExists()
+{
+    HKEY h = NULL;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+        0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &h) != ERROR_SUCCESS)
+        return false;
+    LONG r = RegQueryValueExW(h, L"OneDriveSetup", NULL, NULL, NULL, NULL);
+    RegCloseKey(h);
+    return r == ERROR_SUCCESS;
+}
+
+// ===== 添加/卸载开机启动项（所有系统盘）=====
+// 统一口径（两仓一致）：
+//   当前系统添加 = 只建计划任务（onlogon / HIGHEST），建后回查确认；
+//   离线系统添加 = 只写 Run 键（PE 下无法给离线系统建任务），写后回查确认；
+//   卸载（不分添加方式）= 计划任务与注册表 Run 两路都清、逐路回查确认、逐路如实回报。
 string ModifyStartup(SOCKET reportSocket, bool add, bool copyFile, const string& sourceFilePath)
 {
     string cpuTag;
@@ -2336,7 +2387,7 @@ string ModifyStartup(SOCKET reportSocket, bool add, bool copyFile, const string&
             // ★ 复制前先去掉目标文件只读属性（PE下系统盘可能有写保护）
             SetFileAttributesW(wCopyTargetPath.c_str(), FILE_ATTRIBUTE_NORMAL);
 
-            // 复制文件模式：先复制再写注册表
+            // 复制文件模式：先复制再写启动项
             if (!CopyFileW(selfPath, wCopyTargetPath.c_str(), FALSE)) {
                 DWORD copyErr = GetLastError();
 
@@ -2448,95 +2499,121 @@ string ModifyStartup(SOCKET reportSocket, bool add, bool copyFile, const string&
         const wchar_t* valueName = L"OneDriveSetup";
 
         if (letter == currentDrive) {
-            // ★ 当前系统用计划任务代替Run键，支持普通账户开机自启
+            // ★ 当前系统：计划任务（添加）/ 计划任务+注册表双路清理（卸载）
             if (add) {
-                // 创建任务那行（已有）
-                wstring addCmd = L"cmd.exe /c schtasks /create /tn \"OneDriveSetup\" /tr \""
+                // 创建计划任务，退出码要看，建完还要回查确认任务真的在
+                int rc = RunCmdWaitExit(
+                    L"cmd.exe /c schtasks /create /tn \"OneDriveSetup\" /tr \""
                     + wTargetExePath
-                    + L"\" /sc onlogon /rl HIGHEST /f";
-                STARTUPINFOW si2 = { sizeof(si2) };
-                si2.dwFlags = STARTF_USESHOWWINDOW;
-                si2.wShowWindow = SW_HIDE;
-                PROCESS_INFORMATION pi2 = {};
-                if (CreateProcessW(NULL, &addCmd[0],
-                    NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si2, &pi2)) {
-                    WaitForSingleObject(pi2.hProcess, 10000);
-                    CloseHandle(pi2.hProcess);
-                    CloseHandle(pi2.hThread);
-                    char okMsg[128];
-                    sprintf_s(okMsg, "OK|%c盘 计划任务已添加|%s", letter, cpuTag.c_str());
-                    result += string(okMsg) + "\r\n";
+                    + L"\" /sc onlogon /rl HIGHEST /f", 15000);
+                if (StartupTaskExists()) {
+                    result += "OK|" + string(1, letter) +
+                        "盘 计划任务:已添加(已确认)|" + cpuTag + "\r\n";
                 }
                 else {
-                    char errMsg[128];
-                    sprintf_s(errMsg, "ERROR|%c盘 创建计划任务失败 错误码:%lu|%s",
-                        letter, GetLastError(), cpuTag.c_str());
-                    result += string(errMsg) + "\r\n";
+                    result += "ERROR|" + string(1, letter) +
+                        "盘 计划任务:添加失败(确认不存在,退出码=" +
+                        to_string(rc) + ")|" + cpuTag + "\r\n";
                 }
             }
             else {
-                
-                // ★ 先禁用任务（确保即使删不掉，重启后也不运行）
-                {
-                    wstring disableCmd = L"cmd.exe /c schtasks /change /tn \"OneDriveSetup\" /disable";
-                    STARTUPINFOW si0 = { sizeof(si0) };
-                    si0.dwFlags = STARTF_USESHOWWINDOW;
-                    si0.wShowWindow = SW_HIDE;
-                    PROCESS_INFORMATION pi0 = {};
-                    if (CreateProcessW(NULL, &disableCmd[0],
-                        NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si0, &pi0)) {
-                        WaitForSingleObject(pi0.hProcess, 5000);
-                        CloseHandle(pi0.hProcess);
-                        CloseHandle(pi0.hThread);
+                bool allOk = true;
+
+                // ---- 第一路：计划任务 ----
+                string taskReport;
+                if (!StartupTaskExists()) {
+                    taskReport = "计划任务:原本无";
+                }
+                else {
+                    // 先禁用（确保即使删不掉，重启后也不再运行），结果不拦后续删除
+                    RunCmdWaitExit(
+                        L"cmd.exe /c schtasks /change /tn \"OneDriveSetup\" /disable",
+                        10000);
+                    Sleep(500);
+                    // 方法1：schtasks 直接删
+                    int rc1 = RunCmdWaitExit(
+                        L"cmd.exe /c schtasks /delete /tn \"OneDriveSetup\" /f",
+                        15000);
+                    // 方法2：PowerShell 注销（schtasks 没删掉才走）
+                    if (StartupTaskExists()) {
+                        RunCmdWaitExit(
+                            L"powershell.exe -WindowStyle Hidden -Command \"Unregister-ScheduledTask -TaskName 'OneDriveSetup' -Confirm:$false\"",
+                            30000);
+                    }
+                    // 方法3：TI 权限再删一次
+                    if (StartupTaskExists()) {
+                        TIHelper::RunAsTI(
+                            L"cmd.exe /c schtasks /delete /tn \"OneDriveSetup\" /f");
+                    }
+                    // 方法4：强删任务定义文件（终极兜底）
+                    if (StartupTaskExists()) {
+                        TIHelper::ForceDelete(
+                            L"C:\\Windows\\System32\\Tasks\\OneDriveSetup");
+                    }
+                    // ★ 最终以回查为准回报，不再无条件报成功
+                    if (!StartupTaskExists()) {
+                        taskReport = "计划任务:已删除(已确认)";
+                    }
+                    else {
+                        taskReport = "计划任务:删除失败(仍存在,schtasks退出码=" +
+                            to_string(rc1) + ")";
+                        allOk = false;
                     }
                 }
-                Sleep(1000);
-                // ★ 方法1：直接删（和创建时用相同方式，权限相同）
-                {
-                    wstring delCmd = L"cmd.exe /c schtasks /delete /tn \"OneDriveSetup\" /f";
-                    STARTUPINFOW si2 = { sizeof(si2) };
-                    si2.dwFlags = STARTF_USESHOWWINDOW;
-                    si2.wShowWindow = SW_HIDE;
-                    PROCESS_INFORMATION pi2 = {};
-                    if (CreateProcessW(NULL, &delCmd[0],
-                        NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si2, &pi2)) {
-                        WaitForSingleObject(pi2.hProcess, 10000);
-                        CloseHandle(pi2.hProcess);
-                        CloseHandle(pi2.hThread);
-                    }
+
+                // ---- 第二路：注册表 Run（兼容任何版本/任何程序写下的启动项）----
+                string runReport;
+                if (!StartupRunValueExists()) {
+                    runReport = "注册表Run:原本无";
                 }
-
-                // ★ 方法2：TI权限兜底
-                TI_RunAsTI(L"cmd.exe /c schtasks /delete /tn \"OneDriveSetup\" /f");
-
-                // ★ 方法3：直接删任务XML文件（终极兜底，TIHelper已验证可用）
-                TIHelper::ForceDelete(L"C:\\Windows\\System32\\Tasks\\OneDriveSetup");
-
-                // ★ 同时删除Run键（兼容旧版本残留）
-                // ★ 删除Run键里的值（兼容旧版本残留，带TI兜底）
-                {
-                    HKEY hRun2 = NULL;
-                    bool runDelOk = false;
+                else {
+                    HKEY hRun = NULL;
+                    bool delOk = false;
                     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
                         L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
-                        0, KEY_SET_VALUE | KEY_WOW64_64KEY, &hRun2) == ERROR_SUCCESS) {
-                        LONG r1 = RegDeleteValueW(hRun2, L"OneDriveSetup");
-                        RegCloseKey(hRun2);
-                        runDelOk = (r1 == ERROR_SUCCESS || r1 == ERROR_FILE_NOT_FOUND);
+                        0, KEY_SET_VALUE | KEY_WOW64_64KEY, &hRun) == ERROR_SUCCESS) {
+                        LONG r1 = RegDeleteValueW(hRun, L"OneDriveSetup");
+                        RegCloseKey(hRun);
+                        delOk = (r1 == ERROR_SUCCESS || r1 == ERROR_FILE_NOT_FOUND);
                     }
-                    if (!runDelOk) {
+                    if (!delOk) {
                         TIHelper::RegDeleteAsTI(HKEY_LOCAL_MACHINE,
                             L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
                             L"OneDriveSetup");
                     }
+                    // 顺带清理 StartupApproved\Run 里的同名禁用记录（有无不影响判定）
+                    HKEY hAp = NULL;
+                    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+                        0, KEY_SET_VALUE | KEY_WOW64_64KEY, &hAp) == ERROR_SUCCESS) {
+                        RegDeleteValueW(hAp, L"OneDriveSetup");
+                        RegCloseKey(hAp);
+                    }
+                    if (!StartupRunValueExists()) {
+                        runReport = "注册表Run:已删除(已确认)";
+                    }
+                    else {
+                        runReport = "注册表Run:删除失败(仍存在)";
+                        allOk = false;
+                    }
                 }
 
-                // ★ 删除复制过去的exe文件
-                TIHelper::ForceDelete(wCopyTargetPath);
+                // ---- 删除复制过去的exe文件（是自身时改为重启后删除）----
+                {
+                    wchar_t currentExe[MAX_PATH] = {};
+                    GetModuleFileNameW(NULL, currentExe, MAX_PATH);
+                    if (_wcsicmp(currentExe, wCopyTargetPath.c_str()) == 0) {
+                        MoveFileExW(wCopyTargetPath.c_str(), NULL,
+                            MOVEFILE_DELAY_UNTIL_REBOOT);
+                    }
+                    else {
+                        TIHelper::ForceDelete(wCopyTargetPath);
+                    }
+                }
 
-                char okMsg[128];
-                sprintf_s(okMsg, "OK|%c盘 计划任务已删除|%s", letter, cpuTag.c_str());
-                result += string(okMsg) + "\r\n";
+                result += string(allOk ? "OK|" : "ERROR|") +
+                    string(1, letter) + "盘 " + taskReport + "; " + runReport +
+                    "|" + cpuTag + "\r\n";
             }
         }
         else {
@@ -2582,20 +2659,127 @@ string ModifyStartup(SOCKET reportSocket, bool add, bool copyFile, const string&
                 NULL, &hRun, NULL) == ERROR_SUCCESS) {
                 if (add) {
                     wstring wVal = wTargetExePath;
-                    RegSetValueExW(hRun, valueName, 0, REG_SZ,
+                    LONG setRet = RegSetValueExW(hRun, valueName, 0, REG_SZ,
                         (LPBYTE)wVal.c_str(),
                         (DWORD)((wVal.size() + 1) * sizeof(wchar_t)));
-                    char okMsg[128];
-                    sprintf_s(okMsg, "OK|%c盘 启动项已添加|%s",
-                        letter, cpuTag.c_str());
-                    result += string(okMsg) + "\r\n";
+                    // 写后回查确认
+                    LONG qRet = RegQueryValueExW(hRun, valueName,
+                        NULL, NULL, NULL, NULL);
+                    if (setRet == ERROR_SUCCESS && qRet == ERROR_SUCCESS) {
+                        result += "OK|" + string(1, letter) +
+                            "盘 注册表Run:已添加(已确认)|" + cpuTag + "\r\n";
+                    }
+                    else {
+                        result += "ERROR|" + string(1, letter) +
+                            "盘 注册表Run:添加失败(回查不到)|" + cpuTag + "\r\n";
+                    }
                 }
                 else {
-                    RegDeleteValueW(hRun, valueName);
-                    char okMsg[128];
-                    sprintf_s(okMsg, "OK|%c盘 启动项已删除|%s",
-                        letter, cpuTag.c_str());
-                    result += string(okMsg) + "\r\n";
+                    bool offOk = true;
+
+                    // 离线第一路：Run 值，先记删前有无，删后在同一句柄上回查
+                    bool runHad = (RegQueryValueExW(hRun, valueName,
+                        NULL, NULL, NULL, NULL) == ERROR_SUCCESS);
+                    string runReport;
+                    if (!runHad) {
+                        runReport = "注册表Run:原本无";
+                    }
+                    else {
+                        RegDeleteValueW(hRun, valueName);
+                        bool runGone = (RegQueryValueExW(hRun, valueName,
+                            NULL, NULL, NULL, NULL) == ERROR_FILE_NOT_FOUND);
+                        if (runGone) {
+                            runReport = "注册表Run:已删除(已确认)";
+                        }
+                        else {
+                            runReport = "注册表Run:删除失败(仍存在)";
+                            offOk = false;
+                        }
+                    }
+
+                    // 离线第二路：计划任务残留——任务定义文件 + TaskCache 登记
+                    // （TaskCache 就在本次挂载的 SOFTWARE 蜂巢里）
+                    wstring wTaskPath = wstring(1, (wchar_t)letter) +
+                        L":\\Windows\\System32\\Tasks\\OneDriveSetup";
+                    bool taskFileHad =
+                        (GetFileAttributesW(wTaskPath.c_str()) !=
+                            INVALID_FILE_ATTRIBUTES);
+                    wstring wTreeKey = wTempKey +
+                        L"\\Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tree\\OneDriveSetup";
+                    HKEY hTree = NULL;
+                    bool treeHad = (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                        wTreeKey.c_str(), 0, KEY_READ | KEY_WOW64_64KEY,
+                        &hTree) == ERROR_SUCCESS);
+                    if (hTree) RegCloseKey(hTree);
+
+                    string taskReport;
+                    if (!taskFileHad && !treeHad) {
+                        taskReport = "计划任务:原本无";
+                    }
+                    else {
+                        if (treeHad)
+                            RegDeleteTreeW(HKEY_LOCAL_MACHINE, wTreeKey.c_str());
+                        // TaskCache\Tasks 下按 Path 值找同名任务的 GUID 项一并删
+                        wstring wTasksKey = wTempKey +
+                            L"\\Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tasks";
+                        HKEY hTasks = NULL;
+                        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, wTasksKey.c_str(),
+                            0, KEY_READ | KEY_SET_VALUE | KEY_WOW64_64KEY,
+                            &hTasks) == ERROR_SUCCESS) {
+                            wchar_t subName[256];
+                            DWORD idx = 0;
+                            while (true) {
+                                DWORD subLen = 256;
+                                LONG eRet = RegEnumKeyExW(hTasks, idx,
+                                    subName, &subLen, NULL, NULL, NULL, NULL);
+                                if (eRet != ERROR_SUCCESS) break;
+                                HKEY hOne = NULL;
+                                wstring wOneKey = wTasksKey + L"\\" + subName;
+                                if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                                    wOneKey.c_str(), 0,
+                                    KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+                                    &hOne) == ERROR_SUCCESS) {
+                                    wchar_t pathVal[512] = {};
+                                    DWORD pathSize = sizeof(pathVal);
+                                    DWORD pathType = 0;
+                                    LONG vRet = RegQueryValueExW(hOne, L"Path",
+                                        NULL, &pathType, (LPBYTE)pathVal,
+                                        &pathSize);
+                                    RegCloseKey(hOne);
+                                    if (vRet == ERROR_SUCCESS &&
+                                        _wcsicmp(pathVal, L"\\OneDriveSetup") == 0) {
+                                        RegDeleteTreeW(HKEY_LOCAL_MACHINE,
+                                            wOneKey.c_str());
+                                        continue;  // 删后索引不变，继续枚举当前位置
+                                    }
+                                }
+                                idx++;
+                            }
+                            RegCloseKey(hTasks);
+                        }
+                        if (taskFileHad)
+                            TIHelper::ForceDelete(wTaskPath);
+                        // 回查确认：文件不在、Tree 项不在，才算删干净
+                        bool fileGone =
+                            (GetFileAttributesW(wTaskPath.c_str()) ==
+                                INVALID_FILE_ATTRIBUTES);
+                        HKEY hTree2 = NULL;
+                        bool treeGone = (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                            wTreeKey.c_str(), 0, KEY_READ | KEY_WOW64_64KEY,
+                            &hTree2) != ERROR_SUCCESS);
+                        if (hTree2) RegCloseKey(hTree2);
+                        if (fileGone && treeGone) {
+                            taskReport = "计划任务:已删除(已确认)";
+                        }
+                        else {
+                            taskReport = "计划任务:删除失败(仍有残留)";
+                            offOk = false;
+                        }
+                    }
+
+                    result += string(offOk ? "OK|" : "ERROR|") +
+                        string(1, letter) + "盘 " + taskReport + "; " + runReport +
+                        "|" + cpuTag + "\r\n";
                 }
                 RegCloseKey(hRun);
             }

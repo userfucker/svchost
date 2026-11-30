@@ -4462,7 +4462,7 @@ static DWORD WINAPI Hb9003ThreadProc(LPVOID p)
 {
     Hb9003Param* hp = (Hb9003Param*)p;
     while (*hp->pHbRunning) {
-        Sleep(10000);
+        Sleep(1000); // 9003心跳1秒一包：控制端看门狗3秒无包即判死重配，为实时感知离线
         if (!*hp->pHbRunning) break;
         vector<char> empty;
         if (!SendPacketSafe(hp->cs, CMD_HEARTBEAT_9003, empty)) break;

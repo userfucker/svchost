@@ -612,12 +612,13 @@ bool TIHelper::RegWriteAsTI(HKEY hRootKey,
         break;
     }
     case REG_BINARY: {
-        // reg.exe /d 需要空格分隔的十六进制字节，如 "03 00 00 00"
+        // reg.exe /d 必须是连续十六进制串，如 "03000000"
+        // ★ 实测教训（B25）：空格分隔的 "03 00 00 00" 会被 reg.exe
+        // 悄悄写坏——4字节存成6字节（000300000000）还报操作成功
         const BYTE* pb = (const BYTE*)pData;
         for (DWORD i = 0; i < dataSize; i++) {
             wchar_t hex[8];
             swprintf_s(hex, L"%02x", pb[i]);
-            if (i > 0) valStr += L" ";
             valStr += hex;
         }
         break;

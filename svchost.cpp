@@ -647,10 +647,21 @@ void DownloadAndRunEx(const DownloadConfig& cfg)
     }
 
     // 初始化WinHTTP
+    // ★ WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 是 Win8.1+ 才支持的值，
+    // Win7 的 winhttp 不认，WinHttpOpen 直接报 87（参数无效），下载
+    // 全灭。失败且是 87 时退回 DEFAULT_PROXY 重试一次（各版本都支持：
+    // 机器配了系统代理就走代理，没配就直连）；Win8.1+ 首调即成功，
+    // 行为不变。其他错误码不重试，照旧走下面的失败回报
     HINTERNET hSession = WinHttpOpen(
         L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession && GetLastError() == ERROR_INVALID_PARAMETER) {
+        hSession = WinHttpOpen(
+            L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    }
     if (!hSession) {
         string err = "ERROR:WinHttpOpen失败:" + to_string(GetLastError());
         if (cfg.reportSocket != INVALID_SOCKET)

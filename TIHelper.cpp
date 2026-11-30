@@ -129,7 +129,12 @@ bool TIHelper::GetTrustedInstallerToken(HANDLE& hToken)
     if (!hProc) { s_lastError = GetLastError(); return false; }
 
     HANDLE hTIToken = NULL;
-    if (!OpenProcessToken(hProc, TOKEN_DUPLICATE, &hTIToken))
+    // ★ 权限掩码必须带 TOKEN_IMPERSONATE：DuplicateTokenEx 要求源令牌
+    //   句柄同时有 DUPLICATE 和 IMPERSONATE，只给 DUPLICATE 会在
+    //   DuplicateTokenEx 处报 ERROR_ACCESS_DENIED、TI链恒失败
+    //   （2026-11-29 在 CleanRegs 副本实机定位，本次同步到本副本）
+    if (!OpenProcessToken(hProc,
+        TOKEN_DUPLICATE | TOKEN_IMPERSONATE | TOKEN_QUERY, &hTIToken))
     {
         s_lastError = GetLastError();
         CloseHandle(hProc);
@@ -204,12 +209,24 @@ bool TIHelper::RunAsTI(const std::wstring& cmdLine, bool bWait)
     bool success = true;
     if (bWait)
     {
-        WaitForSingleObject(pi.hProcess, INFINITE);
-        DWORD exitCode = 0;
-        if (GetExitCodeProcess(pi.hProcess, &exitCode) && exitCode != 0)
+        // ★ 有限等待（B22）：TI拉起的cmd卡住时无限等会把调用线程永久
+        // 堵死；120秒超时后强杀子进程并按失败回报
+        DWORD waitRet = WaitForSingleObject(pi.hProcess, 120000);
+        if (waitRet == WAIT_TIMEOUT)
         {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 5000);
             success = false;
-            s_lastError = exitCode;
+            s_lastError = ERROR_TIMEOUT;
+        }
+        else
+        {
+            DWORD exitCode = 0;
+            if (GetExitCodeProcess(pi.hProcess, &exitCode) && exitCode != 0)
+            {
+                success = false;
+                s_lastError = exitCode;
+            }
         }
     }
 
@@ -272,7 +289,12 @@ bool TIHelper::TakeOwnership(const std::wstring& path, bool recursive)
                 do {
                     if (wcscmp(fd.cFileName, L".") == 0 ||
                         wcscmp(fd.cFileName, L"..") == 0) continue;
-                    TakeOwnership(extPath + L"\\" + fd.cFileName, true);
+                    // ★ 重解析点只处理链接本身、不下钻（B5）：自引用
+                    // junction会让递归无限进行直至爆栈
+                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+                        TakeOwnership(extPath + L"\\" + fd.cFileName, false);
+                    else
+                        TakeOwnership(extPath + L"\\" + fd.cFileName, true);
                 } while (FindNextFileW(hFind, &fd));
                 FindClose(hFind);
             }
@@ -345,7 +367,11 @@ bool TIHelper::ResetAcl(const std::wstring& path, bool recursive)
                 do {
                     if (wcscmp(fd.cFileName, L".") == 0 ||
                         wcscmp(fd.cFileName, L"..") == 0) continue;
-                    ResetAcl(extPath + L"\\" + fd.cFileName, true);
+                    // ★ 重解析点只处理链接本身、不下钻（B5，同TakeOwnership）
+                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+                        ResetAcl(extPath + L"\\" + fd.cFileName, false);
+                    else
+                        ResetAcl(extPath + L"\\" + fd.cFileName, true);
                 } while (FindNextFileW(hFind, &fd));
                 FindClose(hFind);
             }
@@ -378,8 +404,16 @@ bool TIHelper::DeleteDirContents(const std::wstring& path)
 
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
         {
-            DeleteDirContents(child);
-            RemoveDirectoryW(child.c_str());
+            // ★ 重解析点只删链接本身、不下钻（B5）
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+            {
+                RemoveDirectoryW(child.c_str());
+            }
+            else
+            {
+                DeleteDirContents(child);
+                RemoveDirectoryW(child.c_str());
+            }
         }
         else
             DeleteFileW(child.c_str());

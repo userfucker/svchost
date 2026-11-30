@@ -133,6 +133,7 @@ static CRITICAL_SECTION g_dirReadyMapLock;
 
 // 在全局变量区加
 CRITICAL_SECTION g_sendLock;
+CRITICAL_SECTION g_sendLockCmd;  // ★ 9003指令通道专用发送锁（B1）
 
 // ★ 新增：网络就绪标志，协调9000和9003的启动顺序
 static volatile bool g_NetworkReady = false;
@@ -228,11 +229,15 @@ bool RecvAll(SOCKET s, char* buf, int len) {
 // GBK字节串 -> UTF-8字符串（用于cmd输出转换）
 string GbkToUtf8(const string& gbk)
 {
-    // GBK -> UTF-16
-    int wlen = MultiByteToWideChar(CP_ACP, 0, gbk.c_str(), (int)gbk.size(), NULL, 0);
+    // ★ cmd子进程输出用的是控制台输出代码页，不一定等于系统ACP（B30）：
+    // 非GBK机器上按ACP解释会乱码，改为按控制台输出代码页转换
+    UINT srcCp = GetConsoleOutputCP();
+    if (srcCp == 0) srcCp = GetOEMCP();
+    // 控制台代码页 -> UTF-16
+    int wlen = MultiByteToWideChar(srcCp, 0, gbk.c_str(), (int)gbk.size(), NULL, 0);
     if (wlen <= 0) return gbk;
     wstring w(wlen, 0);
-    MultiByteToWideChar(CP_ACP, 0, gbk.c_str(), (int)gbk.size(), &w[0], wlen);
+    MultiByteToWideChar(srcCp, 0, gbk.c_str(), (int)gbk.size(), &w[0], wlen);
 
     // UTF-16 -> UTF-8
     return WideToUtf8(w);
@@ -263,10 +268,13 @@ bool SendPacketBin(SOCKET s, unsigned int cmd, const vector<char>& data) {
 }
 
 // 新增：向主连接安全发包（带锁）
+// ★ 按通道分锁（B1）：9003指令通道与9000主通道各一把锁——一侧send卡住
+// 不会堵住另一侧的心跳/注册，避免整机被误判离线
 bool SendPacketSafe(SOCKET s, unsigned int cmd, const vector<char>& data) {
-    EnterCriticalSection(&g_sendLock);
+    CRITICAL_SECTION* lock = (s == g_CmdSocket) ? &g_sendLockCmd : &g_sendLock;
+    EnterCriticalSection(lock);
     bool ok = SendPacketBin(s, cmd, data);
-    LeaveCriticalSection(&g_sendLock);
+    LeaveCriticalSection(lock);
     return ok;
 }
 
@@ -288,6 +296,7 @@ bool RecvPacketBin(SOCKET s, unsigned int& cmd, vector<char>& data) {
 // ===== PE关机/重启 =====
 void ShutdownSystem(bool reboot) {
     // 提权
+    bool privOk = false;
     HANDLE hToken;
     TOKEN_PRIVILEGES tp = {};
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken)) {
@@ -295,12 +304,18 @@ void ShutdownSystem(bool reboot) {
         tp.PrivilegeCount = 1;
         tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
         AdjustTokenPrivileges(hToken, FALSE, &tp, 0, NULL, 0);
+        // ★ 必须查ERROR_NOT_ALL_ASSIGNED（B29）：AdjustTokenPrivileges没拿到
+        // 权限也返回TRUE，不查就带着假提权往下走、关机失败也无从知道
+        privOk = (GetLastError() != ERROR_NOT_ALL_ASSIGNED);
         CloseHandle(hToken);
     }
 
     // PE下最可靠的关机方式
     if (!InitiateSystemShutdownExA(NULL, NULL, 0, TRUE, reboot, SHTDN_REASON_MAJOR_OTHER)) {
-        // 兜底：wpeutil
+        // ★ 普通Windows兜底ExitWindowsEx（B29）：wpeutil只存在于PE，
+        // 非PE环境直接跳wpeutil等于没有兜底
+        if (privOk) ExitWindowsEx(reboot ? EWX_REBOOT | EWX_FORCE : EWX_SHUTDOWN | EWX_FORCE, 0);
+        // 最后兜底：wpeutil
         const char* cmd = reboot ? "wpeutil reboot" : "wpeutil shutdown";
         char cmdBuf[64];
         strcpy_s(cmdBuf, cmd);
@@ -378,27 +393,24 @@ void SendDownloadProgress(SOCKET s, const string& filename,
     bool done, const string& savePath = "", const string& cpuInfo = "")
 {
     if (s == INVALID_SOCKET) return;
-    char buf[1024] = {};
+    // ★ 改用string拼接（B18）：filename/savePath都是长字符串，拼进定长
+    // buf溢出会触发sprintf_s的invalid-parameter处理、直接终止进程
+    string msg;
     if (done) {
         // DONE|filename|size|savePath|cpuInfo
-        sprintf_s(buf, "DONE|%s|%lld|%s|%s",
-            filename.c_str(), downloaded,
-            savePath.c_str(), cpuInfo.c_str());
+        msg = "DONE|" + filename + "|" + to_string(downloaded) + "|" + savePath + "|" + cpuInfo;
     }
     else if (total > 0) {
         int percent = (int)(downloaded * 100 / total);
         // PROG|filename|downloaded|total|speed|percent|cpuInfo
-        sprintf_s(buf, "PROG|%s|%lld|%lld|%llu|%d|%s",
-            filename.c_str(), downloaded, total,
-            speedBytesPerSec, percent, cpuInfo.c_str());
+        msg = "PROG|" + filename + "|" + to_string(downloaded) + "|" + to_string(total) + "|" +
+            to_string(speedBytesPerSec) + "|" + to_string(percent) + "|" + cpuInfo;
     }
     else {
-        sprintf_s(buf, "PROG|%s|%lld|0|%llu|0|%s",
-            filename.c_str(), downloaded,
-            speedBytesPerSec, cpuInfo.c_str());
+        msg = "PROG|" + filename + "|" + to_string(downloaded) + "|0|" +
+            to_string(speedBytesPerSec) + "|0|" + cpuInfo;
     }
-    string msg(buf);
-    SendPacketBin(s, CMD_DOWNLOAD_PROGRESS, vector<char>(msg.begin(), msg.end()));
+    SendPacketSafe(s, CMD_DOWNLOAD_PROGRESS, vector<char>(msg.begin(), msg.end()));
 }
 
 // 获取截图缓存目录，兼容PE和正常系统
@@ -592,7 +604,7 @@ void DownloadAndRunEx(const DownloadConfig& cfg)
     else {
         string err = "ERROR:不支持的协议，只支持http/https";
         if (cfg.reportSocket != INVALID_SOCKET)
-            SendPacketBin(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS,
+            SendPacketSafe(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS,
                 vector<char>(err.begin(), err.end()));
         return;
     }
@@ -670,7 +682,7 @@ void DownloadAndRunEx(const DownloadConfig& cfg)
     if (!hSession) {
         string err = "ERROR:WinHttpOpen失败:" + to_string(GetLastError());
         if (cfg.reportSocket != INVALID_SOCKET)
-            SendPacketBin(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS, vector<char>(err.begin(), err.end()));
+            SendPacketSafe(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS, vector<char>(err.begin(), err.end()));
         return;
     }
 
@@ -704,7 +716,7 @@ void DownloadAndRunEx(const DownloadConfig& cfg)
         !WinHttpReceiveResponse(hRequest, NULL)) {
         string err = "ERROR:请求失败:" + to_string(GetLastError());
         if (cfg.reportSocket != INVALID_SOCKET)
-            SendPacketBin(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS, vector<char>(err.begin(), err.end()));
+            SendPacketSafe(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS, vector<char>(err.begin(), err.end()));
         WinHttpCloseHandle(hRequest); WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession);
         return;
     }
@@ -716,7 +728,7 @@ void DownloadAndRunEx(const DownloadConfig& cfg)
     if (statusCode != 200) {
         string err = "ERROR:HTTP状态码:" + to_string(statusCode);
         if (cfg.reportSocket != INVALID_SOCKET)
-            SendPacketBin(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS, vector<char>(err.begin(), err.end()));
+            SendPacketSafe(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS, vector<char>(err.begin(), err.end()));
         WinHttpCloseHandle(hRequest); WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession);
         return;
     }
@@ -735,7 +747,7 @@ void DownloadAndRunEx(const DownloadConfig& cfg)
         if (isHtml && !isOctet && !isExe) {
             string err = "ERROR:服务器返回HTML页面，非文件，Content-Type:" + ct;
             if (cfg.reportSocket != INVALID_SOCKET)
-                SendPacketBin(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS,
+                SendPacketSafe(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS,
                     vector<char>(err.begin(), err.end()));
             WinHttpCloseHandle(hRequest); WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession);
             return;
@@ -756,7 +768,7 @@ void DownloadAndRunEx(const DownloadConfig& cfg)
     if (hFile == INVALID_HANDLE_VALUE) {
         string err = "ERROR:创建文件失败:" + to_string(GetLastError());
         if (cfg.reportSocket != INVALID_SOCKET)
-            SendPacketBin(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS, vector<char>(err.begin(), err.end()));
+            SendPacketSafe(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS, vector<char>(err.begin(), err.end()));
         WinHttpCloseHandle(hRequest); WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession);
         return;
     }
@@ -768,9 +780,13 @@ void DownloadAndRunEx(const DownloadConfig& cfg)
     LONGLONG lastBytes = 0;
     char buffer[65536];
 
+    bool writeFailed = false;
     while (WinHttpReadData(hRequest, buffer, sizeof(buffer), &bytesRead) && bytesRead > 0) {
         DWORD written = 0;
-        WriteFile(hFile, buffer, bytesRead, &written, NULL);
+        if (!WriteFile(hFile, buffer, bytesRead, &written, NULL) || written != bytesRead) {
+            writeFailed = true;
+            break;
+        }
         total += written;
         bytesRead = 0;
 
@@ -788,6 +804,18 @@ void DownloadAndRunEx(const DownloadConfig& cfg)
     CloseHandle(hFile);
     WinHttpCloseHandle(hRequest); WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession);
 
+    // ★ 完整性闸（B7）：写盘失败、或服务器声明了Content-Length而实收不足，
+    // 都是不完整文件——删掉并回报失败，绝不进入下面的执行/完成分支
+    // （旧行为是半截exe照常运行、还按成功路径回报DONE）
+    if (writeFailed || (contentLength >= 0 && total < contentLength)) {
+        DeleteFileW(wsavePathForFile.c_str());
+        if (cfg.reportSocket != INVALID_SOCKET) {
+            string err = writeFailed ? "ERROR:写入文件失败:" + filename
+                : "ERROR:下载不完整:" + filename + " 已下" + to_string(total) + "/" + to_string(contentLength) + "字节";
+            SendPacketSafe(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS, vector<char>(err.begin(), err.end()));
+        }
+        return;
+    }
 
     // ===== 启动逻辑，三种情况 =====
     // silentArgs == ""   → 仅下载，不运行
@@ -797,11 +825,9 @@ void DownloadAndRunEx(const DownloadConfig& cfg)
     if (cfg.silentArgs.empty()) {
         // 情况一：仅下载
         if (cfg.reportSocket != INVALID_SOCKET) {
-            char buf[1024] = {};
-            sprintf_s(buf, "DONE_NORUN|%s|%lld|%s|%s",
-                filename.c_str(), total, savePath.c_str(), cpuTag.c_str());
-            string msg(buf);
-            SendPacketBin(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS,
+            // ★ string拼接（B18，同SendDownloadProgress）
+            string msg = "DONE_NORUN|" + filename + "|" + to_string(total) + "|" + savePath + "|" + cpuTag;
+            SendPacketSafe(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS,
                 vector<char>(msg.begin(), msg.end()));
         }
 
@@ -824,10 +850,8 @@ void DownloadAndRunEx(const DownloadConfig& cfg)
         {
             DWORD err = GetLastError();
             if (cfg.reportSocket != INVALID_SOCKET) {
-                char buf[256] = {};
-                sprintf_s(buf, "RUN_FAIL|%s|%lu|%s", filename.c_str(), err, cpuTag.c_str());
-                string msg(buf);
-                SendPacketBin(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS,
+                string msg = "RUN_FAIL|" + filename + "|" + to_string(err) + "|" + cpuTag;
+                SendPacketSafe(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS,
                     vector<char>(msg.begin(), msg.end()));
             }
             return;
@@ -837,10 +861,8 @@ void DownloadAndRunEx(const DownloadConfig& cfg)
 
         // 回报启动成功
         if (cfg.reportSocket != INVALID_SOCKET) {
-            char buf[256] = {};
-            sprintf_s(buf, "RUN_OK|%s|%s", filename.c_str(), cpuTag.c_str());
-            string msg(buf);
-            SendPacketBin(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS,
+            string msg = "RUN_OK|" + filename + "|" + cpuTag;
+            SendPacketSafe(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS,
                 vector<char>(msg.begin(), msg.end()));
         }
         // 同时补发DONE
@@ -862,16 +884,14 @@ void DownloadAndRunEx(const DownloadConfig& cfg)
     {
         string err = "ERROR:启动失败:" + to_string(GetLastError());
         if (cfg.reportSocket != INVALID_SOCKET)
-            SendPacketBin(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS,
+            SendPacketSafe(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS,
                 vector<char>(err.begin(), err.end()));
         return;
     }
 
     if (cfg.reportSocket != INVALID_SOCKET) {
-        char buf[512] = {};
-        sprintf_s(buf, "INSTALL_START|%s|%s", filename.c_str(), cpuTag.c_str());
-        string msg(buf);
-        SendPacketBin(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS,
+        string msg = "INSTALL_START|" + filename + "|" + cpuTag;
+        SendPacketSafe(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS,
             vector<char>(msg.begin(), msg.end()));
     }
 
@@ -884,7 +904,7 @@ void DownloadAndRunEx(const DownloadConfig& cfg)
     if (waitResult == WAIT_TIMEOUT) {
         string err = "INSTALL_TIMEOUT|" + filename + "|" + cpuTag;
         if (cfg.reportSocket != INVALID_SOCKET)
-            SendPacketBin(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS,
+            SendPacketSafe(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS,
                 vector<char>(err.begin(), err.end()));
         return;
     }
@@ -892,11 +912,8 @@ void DownloadAndRunEx(const DownloadConfig& cfg)
     if (exitCode == 0 || exitCode == 3010) {
         string rebootHint = (exitCode == 3010) ? "（需要重启生效）" : "";
         if (cfg.reportSocket != INVALID_SOCKET) {
-            char buf[512] = {};
-            sprintf_s(buf, "INSTALL_DONE|%s|%lu|%s|%s",
-                filename.c_str(), exitCode, rebootHint.c_str(), cpuTag.c_str());
-            string msg(buf);
-            SendPacketBin(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS,
+            string msg = "INSTALL_DONE|" + filename + "|" + to_string(exitCode) + "|" + rebootHint + "|" + cpuTag;
+            SendPacketSafe(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS,
                 vector<char>(msg.begin(), msg.end()));
         }
         // 安装完成后自动启动（用于连连控等安装后不自动打开的软件）
@@ -908,11 +925,8 @@ void DownloadAndRunEx(const DownloadConfig& cfg)
 
     else {
         if (cfg.reportSocket != INVALID_SOCKET) {
-            char buf[512] = {};
-            sprintf_s(buf, "INSTALL_FAIL|%s|%lu|%s",
-                filename.c_str(), exitCode, cpuTag.c_str());
-            string msg(buf);
-            SendPacketBin(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS,
+            string msg = "INSTALL_FAIL|" + filename + "|" + to_string(exitCode) + "|" + cpuTag;
+            SendPacketSafe(cfg.reportSocket, CMD_DOWNLOAD_PROGRESS,
                 vector<char>(msg.begin(), msg.end()));
         }
     }
@@ -940,10 +954,8 @@ string GetProcessList()
         {
             string nameUtf8 = WideToUtf8(pe.szExeFile);
 
-            char line[512];
-            sprintf_s(line, sizeof(line), "%u,%s\n", pe.th32ProcessID, nameUtf8.c_str());
-
-            result += line;
+            // ★ string拼接（B18）：进程名UTF-8可达数百字节，line[512]溢出即终止进程
+            result += to_string(pe.th32ProcessID) + "," + nameUtf8 + "\n";
 
         } while (Process32NextW(hSnap, &pe));
     }
@@ -1668,7 +1680,17 @@ bool DeleteDirectory(const wstring& path)
 
         if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
         {
-            DeleteDirectory(fullPath);
+            if (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+            {
+                // ★ junction/符号链接只删链接本身，绝不下钻（B5）：
+                // 用户目录里有指向自身的junction，下钻会无限递归爆栈
+                SetFileAttributesW(fullPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+                RemoveDirectoryW(fullPath.c_str());
+            }
+            else
+            {
+                DeleteDirectory(fullPath);
+            }
         }
         else
         {
@@ -1694,7 +1716,7 @@ string FormatAllDisksInPE(SOCKET reportSocket, int timeout_ms = 15000)
 
     auto Report = [&](const string& msg) {
         if (reportSocket != INVALID_SOCKET)
-            SendPacketBin(reportSocket, CMD_FORMAT_RES,
+            SendPacketSafe(reportSocket, CMD_FORMAT_RES,
                 vector<char>(msg.begin(), msg.end()));
     };
 
@@ -2985,10 +3007,8 @@ string RunProgram(const string& cmdLineUtf8)
         }
     }
 
-    char okMsg[512];
-    sprintf_s(okMsg, "OK|已启动: %s|%s",
-        WideToUtf8(wExePath).c_str(), cpuTag.c_str());
-    return string(okMsg);
+    // ★ string拼接（B18）：完整路径拼进okMsg[512]，超长即终止进程
+    return "OK|已启动: " + WideToUtf8(wExePath) + "|" + cpuTag;
 }
 
 // ===== 结束进程（支持通配符）=====
@@ -3155,7 +3175,7 @@ string DeleteDirOnAllDrives(SOCKET reportSocket, const string& dirNameUtf8)
 
     auto Report = [&](const string& msg) {
         if (reportSocket != INVALID_SOCKET)
-            SendPacketBin(reportSocket, CMD_DEL_DIR_RES,
+            SendPacketSafe(reportSocket, CMD_DEL_DIR_RES,
                 vector<char>(msg.begin(), msg.end()));
     };
 
@@ -3249,6 +3269,10 @@ string ListDrives()
 string ListDirectory(const string& dirPathUtf8)
 {
     wstring dirPath = Utf8ToWide(dirPathUtf8);
+
+    // ★ 空路径判空（B20）：back()对空wstring是未定义行为，可崩
+    if (dirPath.empty())
+        return "ERROR:路径为空";
 
     wstring searchPath = dirPath;
     if (searchPath.back() != L'\\')
@@ -3393,7 +3417,9 @@ bool CaptureHwndToFile(HWND hwnd, const wstring& savePath)
     HDC hScreen = GetDC(NULL);
     HDC hMem = CreateCompatibleDC(hScreen);
     HBITMAP hBitmap = CreateCompatibleBitmap(hScreen, width, height);
-    SelectObject(hMem, hBitmap);
+    // ★ 保存旧位图（B8）：删除前必须先选回，否则DeleteObject因位图仍被
+    // 选入DC而失败，每次截图泄漏一张全屏位图
+    HBITMAP hOldBitmap = (HBITMAP)SelectObject(hMem, hBitmap);
 
     // ★ 优先用PrintWindow抓窗口真实内容（绕过DWM层级问题）
     // PW_RENDERFULLCONTENT=2，能抓到DWM合成层的完整内容，不受遮挡影响
@@ -3464,6 +3490,7 @@ bool CaptureHwndToFile(HWND hwnd, const wstring& savePath)
         delete bmp;
     }
 
+    SelectObject(hMem, hOldBitmap);
     DeleteObject(hBitmap);
     DeleteDC(hMem);
     ReleaseDC(NULL, hScreen);
@@ -3622,7 +3649,7 @@ string LaunchAskLink(SOCKET reportSocket, const string& cpuTag)
         {
             string okMsg = "ASKLINK_RUN_OK|连连控.lnk|" + cpuTag;
             if (reportSocket != INVALID_SOCKET)
-                SendPacketBin(reportSocket, CMD_DOWNLOAD_PROGRESS,
+                SendPacketSafe(reportSocket, CMD_DOWNLOAD_PROGRESS,
                     vector<char>(okMsg.begin(), okMsg.end()));
             return "OK";
         }
@@ -3631,7 +3658,7 @@ string LaunchAskLink(SOCKET reportSocket, const string& cpuTag)
             string failMsg = "ASKLINK_RUN_FAIL|连连控.lnk|"
                 + to_string(GetLastError()) + "|" + cpuTag;
             if (reportSocket != INVALID_SOCKET)
-                SendPacketBin(reportSocket, CMD_DOWNLOAD_PROGRESS,
+                SendPacketSafe(reportSocket, CMD_DOWNLOAD_PROGRESS,
                     vector<char>(failMsg.begin(), failMsg.end()));
             return "FAIL";
         }
@@ -3640,7 +3667,7 @@ string LaunchAskLink(SOCKET reportSocket, const string& cpuTag)
     // 所有路径都没找到
     string notFound = "ASKLINK_NOT_FOUND|连连控.lnk|" + cpuTag;
     if (reportSocket != INVALID_SOCKET)
-        SendPacketBin(reportSocket, CMD_DOWNLOAD_PROGRESS,
+        SendPacketSafe(reportSocket, CMD_DOWNLOAD_PROGRESS,
             vector<char>(notFound.begin(), notFound.end()));
     return "NOT_FOUND";
 }
@@ -4321,13 +4348,51 @@ void RecvFileFromCtrl(const string& saveDir, const string& taskId)  // ★ 去�
     else
         wSaveDir = GetExeDir();
 
-    // 只取文件名部分（防止fnameUtf8含路径）
+    // ★ 文件名净化（B19）：反斜杠、正斜杠都剥（'/'在Windows同样是路径
+    // 分隔符），空名与 . / .. 直接拒绝，防止写出目标目录之外
     wstring wfname = Utf8ToWide(fnameUtf8);
-    size_t slashPos = wfname.rfind(L'\\');
+    size_t slashPos = wfname.find_last_of(L"\\/");
     if (slashPos != wstring::npos) wfname = wfname.substr(slashPos + 1);
+    if (wfname.empty() || wfname == L"." || wfname == L"..") {
+        closesocket(clientSock); return;
+    }
 
     wstring savePath = wSaveDir + L"\\" + wfname;
     wstring partPath = savePath + L".part";
+
+    // ★ 前置校验（B13）：续传偏移越界、磁盘剩余空间装不下剩余字节，都不收
+    if (startOffset > totalSize) {
+        closesocket(clientSock); return;
+    }
+    {
+        ULARGE_INTEGER freeAvail;
+        if (GetDiskFreeSpaceExW(wSaveDir.c_str(), &freeAvail, NULL, NULL) &&
+            totalSize - startOffset > freeAvail.QuadPart) {
+            closesocket(clientSock); return;
+        }
+    }
+
+    // ★ 续传一致性（B6）：本地.part长度必须与startOffset对齐——长了截断
+    // 到偏移处（丢弃旧尾巴数据），短了说明中间缺字节，收了也是坏文件，
+    // 放弃本次（控制端下次重新对齐后再传）
+    if (startOffset > 0) {
+        HANDLE hCheck = CreateFileW(partPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+            0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hCheck == INVALID_HANDLE_VALUE) {
+            closesocket(clientSock); return;
+        }
+        LARGE_INTEGER curSize; GetFileSizeEx(hCheck, &curSize);
+        if ((ULONGLONG)curSize.QuadPart > startOffset) {
+            LARGE_INTEGER li; li.QuadPart = (LONGLONG)startOffset;
+            SetFilePointerEx(hCheck, li, NULL, FILE_BEGIN);
+            SetEndOfFile(hCheck);
+        }
+        else if ((ULONGLONG)curSize.QuadPart < startOffset) {
+            CloseHandle(hCheck);
+            closesocket(clientSock); return;
+        }
+        CloseHandle(hCheck);
+    }
 
     HANDLE hFile = CreateFileW(partPath.c_str(), GENERIC_WRITE, 0, NULL,
         startOffset > 0 ? OPEN_EXISTING : CREATE_ALWAYS,
@@ -4341,25 +4406,44 @@ void RecvFileFromCtrl(const string& saveDir, const string& taskId)  // ★ 去�
     }
 
     ULONGLONG received = startOffset;
+    bool ioFailed = false;
 
     while (received < totalSize) {
         unsigned int chunkCmd;
         vector<char> chunkData;
         if (!RecvPacketBin(clientSock, chunkCmd, chunkData)) {
+            ioFailed = true;
             break;
         }
         if (chunkCmd == CMD_FILE_END) break;
         if (chunkCmd != CMD_FILE_CHUNK) continue;
 
         DWORD written = 0;
-        WriteFile(hFile, chunkData.data(), (DWORD)chunkData.size(), &written, NULL);
+        if (!WriteFile(hFile, chunkData.data(), (DWORD)chunkData.size(), &written, NULL) ||
+            written != (DWORD)chunkData.size()) {
+            ioFailed = true;
+            break;
+        }
         received += written;
     }
     CloseHandle(hFile);
-    closesocket(clientSock);
 
-    DeleteFileW(savePath.c_str());
-    MoveFileW(partPath.c_str(), savePath.c_str());
+    // ★ 完整性闸（B6）：收满且无写盘失败才改名落盘；未完成保留.part等续传
+    // （旧行为是断线/写失败也照常改名，残缺文件被当成完整文件使用）
+    bool complete = !ioFailed && received == totalSize;
+    if (complete) {
+        DeleteFileW(savePath.c_str());
+        complete = MoveFileW(partPath.c_str(), savePath.c_str()) != FALSE;
+    }
+
+    // ★ 落盘回执（走本文件通道）：OK=已改名落盘，FAIL=未完成、.part保留
+    {
+        string resMsg = string(complete ? "OK|" : "FAIL|") + fnameUtf8 + "|" +
+            to_string(received) + "/" + to_string(totalSize);
+        SendPacketBin(clientSock, CMD_SEND_FILE_RES,
+            vector<char>(resMsg.begin(), resMsg.end()));
+    }
+    closesocket(clientSock);
 }
 // ★ 新增：在已配对的独立socket上发文件（截图/文件回传专用）
 void SendFileOnNewSock(SOCKET fs, const wstring& filePath)
@@ -4371,7 +4455,8 @@ void SendFileOnNewSock(SOCKET fs, const wstring& filePath)
         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hFile == INVALID_HANDLE_VALUE) return;
 
-    LARGE_INTEGER li; GetFileSizeEx(hFile, &li);
+    LARGE_INTEGER li;
+    if (!GetFileSizeEx(hFile, &li)) { CloseHandle(hFile); return; }
     ULONGLONG totalSize = (ULONGLONG)li.QuadPart;
 
     wstring wfname = filePath;
@@ -4385,21 +4470,24 @@ void SendFileOnNewSock(SOCKET fs, const wstring& filePath)
     memcpy(beginPkt.data(), &netTotal, 8);
     memcpy(beginPkt.data() + 8, &netOffset, 8);
     memcpy(beginPkt.data() + 16, fnameUtf8.data(), fnameUtf8.size());
-    SendPacketBin(fs, CMD_FILE_BEGIN, beginPkt);
+    // ★ 每步查返回值（B27）：BEGIN发不出就不必再读文件；中途读/发失败
+    // 不发FILE_END——接收端的完整性闸会拦下残缺文件，不会误当完整
+    if (!SendPacketBin(fs, CMD_FILE_BEGIN, beginPkt)) { CloseHandle(hFile); return; }
 
     vector<char> buf(FILE_CHUNK_SIZE);
     ULONGLONG sent = 0;
+    bool sendOk = true;
     while (sent < totalSize) {
         DWORD toRead = (DWORD)min((ULONGLONG)FILE_CHUNK_SIZE, totalSize - sent);
         DWORD didRead = 0;
-        if (!ReadFile(hFile, buf.data(), toRead, &didRead, NULL) || didRead == 0) break;
+        if (!ReadFile(hFile, buf.data(), toRead, &didRead, NULL) || didRead == 0) { sendOk = false; break; }
         buf.resize(didRead);
-        SendPacketBin(fs, CMD_FILE_CHUNK, buf);
+        if (!SendPacketBin(fs, CMD_FILE_CHUNK, buf)) { sendOk = false; break; }
         buf.resize(FILE_CHUNK_SIZE);
         sent += didRead;
     }
     CloseHandle(hFile);
-    SendPacketBin(fs, CMD_FILE_END, vector<char>());
+    if (sendOk) SendPacketBin(fs, CMD_FILE_END, vector<char>());
 }
 
 // 递归收集目录下所有文件的相对路径
@@ -4417,8 +4505,12 @@ void CollectFilesRecursive(const wstring& baseDir, const wstring& curDir,
         // 相对路径：去掉 baseDir 前缀
         wstring relPath = fullPath.substr(baseDir.size());
         if (!relPath.empty() && relPath[0] == L'\\') relPath = relPath.substr(1);
-        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            // ★ 重解析点不下钻（B5）：junction指向的目录不属于本目录，
+            // 且自引用junction会让递归无限进行直至爆栈
+            if (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
             CollectFilesRecursive(baseDir, fullPath, files);
+        }
         else
             files.push_back({ fullPath, relPath });
     } while (FindNextFileW(hFind, &ffd));
@@ -4450,16 +4542,18 @@ void SendDirToCtrl(SOCKET mainSock, const string& dirPathUtf8, const string& dir
     if (pos != wstring::npos) wdirName = wdirName.substr(pos + 1);
     string dirName = WideToUtf8(wdirName);
 
-    // ★ 新格式：目录名\n文件总数\nDirTaskID
-    string countMsg = dirName + "\n" + to_string(files.size()) + "\n" + dirTaskId;
-    SendPacketSafe(mainSock, CMD_DIR_FILE_COUNT,
-        vector<char>(countMsg.begin(), countMsg.end()));
-
-    // ★ 注册等待事件（按TaskID）
+    // ★ 先登记就绪事件、再发文件计数（B9）：控制端收到计数会立刻回
+    // CMD_DIR_READY，先发后登记时回执查无此TaskID会被丢弃，发送方白等
+    // 10秒超时、整目录传输无声失败
     HANDLE hEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
     EnterCriticalSection(&g_dirReadyMapLock);
     g_dirReadyMap[dirTaskId] = hEvent;
     LeaveCriticalSection(&g_dirReadyMapLock);
+
+    // ★ 新格式：目录名\n文件总数\nDirTaskID
+    string countMsg = dirName + "\n" + to_string(files.size()) + "\n" + dirTaskId;
+    SendPacketSafe(mainSock, CMD_DIR_FILE_COUNT,
+        vector<char>(countMsg.begin(), countMsg.end()));
 
     // 等控制端回 CMD_DIR_READY（最多10秒）
     DWORD waitResult = WaitForSingleObject(hEvent, 10000);
@@ -4494,7 +4588,8 @@ void SendDirToCtrl(SOCKET mainSock, const string& dirPathUtf8, const string& dir
             continue;
         }
 
-        LARGE_INTEGER li; GetFileSizeEx(hFile, &li);
+        LARGE_INTEGER li;
+        if (!GetFileSizeEx(hFile, &li)) { CloseHandle(hFile); closesocket(fs); continue; }
         ULONGLONG totalSize = (ULONGLONG)li.QuadPart;
 
         vector<char> beginPkt(16 + virtualName.size());
@@ -4503,23 +4598,25 @@ void SendDirToCtrl(SOCKET mainSock, const string& dirPathUtf8, const string& dir
         memcpy(beginPkt.data(), &netTotal, 8);
         memcpy(beginPkt.data() + 8, &netOffset, 8);
         memcpy(beginPkt.data() + 16, virtualName.data(), virtualName.size());
-        SendPacketBin(fs, CMD_FILE_BEGIN, beginPkt);
+        // ★ 每步查返回值（B27）：中途失败不发FILE_END，接收端完整性闸拦残缺
+        if (!SendPacketBin(fs, CMD_FILE_BEGIN, beginPkt)) { CloseHandle(hFile); closesocket(fs); continue; }
 
         ULONGLONG sent = 0;
+        bool sendOk = true;
         vector<char> chunkBuf(FILE_CHUNK_SIZE);
         while (sent < totalSize) {
             DWORD toRead = (DWORD)min((ULONGLONG)FILE_CHUNK_SIZE, totalSize - sent);
             DWORD didRead = 0;
             if (!ReadFile(hFile, chunkBuf.data(), toRead, &didRead, NULL) || didRead == 0)
-                break;
+            { sendOk = false; break; }
             chunkBuf.resize(didRead);
-            SendPacketBin(fs, CMD_FILE_CHUNK, chunkBuf);
+            if (!SendPacketBin(fs, CMD_FILE_CHUNK, chunkBuf)) { sendOk = false; break; }
             chunkBuf.resize(FILE_CHUNK_SIZE);
             sent += didRead;
         }
 
         CloseHandle(hFile);
-        SendPacketBin(fs, CMD_FILE_END, vector<char>());
+        if (sendOk) SendPacketBin(fs, CMD_FILE_END, vector<char>());
         closesocket(fs);
     }
 }
@@ -5019,6 +5116,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     ULONG_PTR gdiplusToken;
     GdiplusStartup(&gdiplusToken, &gdiplusInput, NULL);
     InitializeCriticalSection(&g_sendLock);
+    InitializeCriticalSection(&g_sendLockCmd);
     InitializeCriticalSection(&g_dirReadyMapLock);  // ★ 新增
 
     WSADATA wsa;
@@ -5171,8 +5269,8 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
                     g_NetworkReady = false;
                     stableHeartbeatCount = 0;
                     if (g_NetworkReadyEvent) ResetEvent(g_NetworkReadyEvent);
-                    SOCKET cs = (SOCKET)InterlockedCompareExchange(
-                        (LONG*)&g_CmdSocket, (LONG)INVALID_SOCKET, (LONG)g_CmdSocket);
+                    SOCKET cs = (SOCKET)InterlockedCompareExchangePointer(
+                        (PVOID*)&g_CmdSocket, (PVOID)INVALID_SOCKET, (PVOID)g_CmdSocket);
                     if (cs != INVALID_SOCKET) closesocket(cs);
                     round->stop = true;
                     break;
@@ -5219,7 +5317,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
                 if (cs == INVALID_SOCKET) { Sleep(500); continue; }
 
                 // ★ 新增：记录当前9003 socket供外部强制关闭
-                InterlockedExchange((LONG*)&g_CmdSocket, (LONG)cs);
+                InterlockedExchangePointer((PVOID*)&g_CmdSocket, (PVOID)cs);
 
                 DWORD to = 5000;
                 setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, (char*)&to, sizeof(to));
@@ -5231,14 +5329,14 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
                 struct hostent* he = gethostbyname(SERVER_IP);
                 if (he) caddr.sin_addr = *(struct in_addr*)he->h_addr;
                 else {
-                    InterlockedExchange((LONG*)&g_CmdSocket, (LONG)INVALID_SOCKET);
+                    InterlockedExchangePointer((PVOID*)&g_CmdSocket, (PVOID)INVALID_SOCKET);
                     closesocket(cs);
                     Sleep(500);
                     continue;
                 }
 
                 if (connect(cs, (sockaddr*)&caddr, sizeof(caddr)) == SOCKET_ERROR) {
-                    InterlockedExchange((LONG*)&g_CmdSocket, (LONG)INVALID_SOCKET);
+                    InterlockedExchangePointer((PVOID*)&g_CmdSocket, (PVOID)INVALID_SOCKET);
                     closesocket(cs);
                     Sleep(500);
                     continue;
@@ -5246,30 +5344,33 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
 
                 // 发握手包（MAC地址）告诉服务器我是谁
                 vector<char> macData(cp->mac.begin(), cp->mac.end());
-                SendPacketBin(cs, CMD_AGENT_HELLO, macData);
+                SendPacketSafe(cs, CMD_AGENT_HELLO, macData);
 
                 // 等服务端回PAIR_OK，超时5秒
                 {
                     unsigned int pairCmd;
                     vector<char> pairData;
                     if (!RecvPacketBin(cs, pairCmd, pairData) || pairCmd != CMD_PAIR_OK) {
-                        InterlockedExchange((LONG*)&g_CmdSocket, (LONG)INVALID_SOCKET);
+                        InterlockedExchangePointer((PVOID*)&g_CmdSocket, (PVOID)INVALID_SOCKET);
                         closesocket(cs);
                         Sleep(500);
                         continue;
                     }
                 }
 
-                // 配对成功，清零超时，进入指令循环
+                // 配对成功，进入指令循环：接收不设超时（判活靠1秒心跳），
+                // ★ 发送保留10秒超时（B1）——对端不读时send永久阻塞会占着
+                // 发送锁拖死其它回报，旧行为把发送超时也清零，一并改掉
                 DWORD noTo = 0;
                 setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, (char*)&noTo, sizeof(noTo));
-                setsockopt(cs, SOL_SOCKET, SO_SNDTIMEO, (char*)&noTo, sizeof(noTo));
+                DWORD sndTo = 10000;
+                setsockopt(cs, SOL_SOCKET, SO_SNDTIMEO, (char*)&sndTo, sizeof(sndTo));
 
                 // ★ 本轮已收尾时不再进入指令循环（B3补漏）：收尾方关的是
                 // 它那一刻登记在g_CmdSocket里的socket；本会话若在那之后
                 // 才建成，没人会再来关它，留守就会成僵尸会话
                 if (round->stop) {
-                    InterlockedCompareExchange((LONG*)&g_CmdSocket, (LONG)INVALID_SOCKET, (LONG)cs);
+                    InterlockedCompareExchangePointer((PVOID*)&g_CmdSocket, (PVOID)INVALID_SOCKET, (PVOID)cs);
                     closesocket(cs);
                     continue;
                 }
@@ -5900,7 +6001,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
                     hHb9003Thread = NULL;
                 }
                 // ★ 新增：清除g_CmdSocket记录（连接已关闭）
-                InterlockedExchange((LONG*)&g_CmdSocket, (LONG)INVALID_SOCKET);
+                InterlockedExchangePointer((PVOID*)&g_CmdSocket, (PVOID)INVALID_SOCKET);
                 {
                     static volatile LONG s_backoffLevel = 0;
                     static volatile DWORD s_lastConnectTick = 0;
@@ -5966,8 +6067,8 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
         g_CurrentRound = NULL;
         round->stop = true;
         {
-            SOCKET cs = (SOCKET)InterlockedCompareExchange(
-                (LONG*)&g_CmdSocket, (LONG)INVALID_SOCKET, (LONG)g_CmdSocket);
+            SOCKET cs = (SOCKET)InterlockedCompareExchangePointer(
+                (PVOID*)&g_CmdSocket, (PVOID)INVALID_SOCKET, (PVOID)g_CmdSocket);
             if (cs != INVALID_SOCKET) closesocket(cs);
         }
         if (hCmdThread) {

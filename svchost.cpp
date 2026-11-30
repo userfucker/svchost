@@ -226,134 +226,6 @@ bool RecvAll(SOCKET s, char* buf, int len) {
     }
     return true;
 }
-// GBK字节串 -> UTF-8字符串（用于cmd输出转换）
-string GbkToUtf8(const string& gbk)
-{
-    // ★ cmd子进程输出用的是控制台输出代码页，不一定等于系统ACP（B30）：
-    // 非GBK机器上按ACP解释会乱码，改为按控制台输出代码页转换
-    UINT srcCp = GetConsoleOutputCP();
-    if (srcCp == 0) srcCp = GetOEMCP();
-    // 控制台代码页 -> UTF-16
-    int wlen = MultiByteToWideChar(srcCp, 0, gbk.c_str(), (int)gbk.size(), NULL, 0);
-    if (wlen <= 0) return gbk;
-    wstring w(wlen, 0);
-    MultiByteToWideChar(srcCp, 0, gbk.c_str(), (int)gbk.size(), &w[0], wlen);
-
-    // UTF-16 -> UTF-8
-    return WideToUtf8(w);
-}
-
-string ExecCommand(const string& cmd) {
-    // ★ B10 重写：原实现是同步 _popen 读到 EOF——命令不退出就永久堵死
-    // 指令通道、输出无上限、stderr 还看不见。改 CreateProcess + 匿名
-    // 管道：120秒超时（关 Job 对象杀整个进程树，只杀 cmd.exe 会留下它
-    // 拉起的子进程）、输出上限1MB（超限只丢弃、继续读干管道不堵子进
-    // 程）、stderr 合并进输出、stdin 接 NUL（命令等输入时直接读到 EOF
-    // 退出，不会干等到超时）。仍走 cmd.exe /c，输出仍按控制台代码页
-    // 转 UTF-8，返回格式与原来一致，调用方无感知
-    const DWORD EXEC_TIMEOUT_MS = 120000;
-    const size_t EXEC_MAX_OUTPUT = 1024 * 1024;
-
-    string result;
-    string fullCmd = "cmd.exe /c " + cmd;
-
-    SECURITY_ATTRIBUTES sa = {};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-    HANDLE hRead = NULL, hWrite = NULL;
-    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return "error";
-    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
-    HANDLE hNul = CreateFileA("NUL", GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
-
-    // 进程树管理：Job 对象带 KILL_ON_JOB_CLOSE，超时关掉它整树终止
-    HANDLE hJob = CreateJobObject(NULL, NULL);
-    if (hJob) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = {};
-        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(hJob, JobObjectExtendedLimitInformation,
-            &jeli, sizeof(jeli));
-    }
-
-    vector<char> cmdBuf(fullCmd.begin(), fullCmd.end());
-    cmdBuf.push_back('\0');
-    STARTUPINFOA si = {};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdOutput = hWrite;
-    si.hStdError = hWrite;
-    si.hStdInput = (hNul != INVALID_HANDLE_VALUE) ? hNul : NULL;
-    PROCESS_INFORMATION pi = {};
-    BOOL created = CreateProcessA(NULL, cmdBuf.data(), NULL, NULL, TRUE,
-        CREATE_SUSPENDED | CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
-    CloseHandle(hWrite);  // 父进程不留写端，否则管道读不到 EOF
-    if (hNul != INVALID_HANDLE_VALUE) CloseHandle(hNul);
-    if (!created) {
-        CloseHandle(hRead);
-        if (hJob) CloseHandle(hJob);
-        return "error";
-    }
-    if (hJob) AssignProcessToJobObject(hJob, pi.hProcess);
-    ResumeThread(pi.hThread);
-
-    DWORD startTick = GetTickCount();
-    bool timedOut = false, truncated = false;
-    char buf[4096];
-    while (true) {
-        if ((DWORD)(GetTickCount() - startTick) >= EXEC_TIMEOUT_MS) {
-            timedOut = true;
-            break;
-        }
-        DWORD avail = 0;
-        if (!PeekNamedPipe(hRead, NULL, 0, NULL, &avail, NULL)) break;
-        if (avail > 0) {
-            DWORD want = avail < (DWORD)sizeof(buf) ? avail : (DWORD)sizeof(buf);
-            DWORD got = 0;
-            if (!ReadFile(hRead, buf, want, &got, NULL) || got == 0) break;
-            if (result.size() < EXEC_MAX_OUTPUT) {
-                size_t room = EXEC_MAX_OUTPUT - result.size();
-                size_t take = (size_t)got < room ? (size_t)got : room;
-                result.append(buf, take);
-                if (take < (size_t)got) truncated = true;
-            }
-            else truncated = true;
-            continue;
-        }
-        // 管道暂时没数据：直接子进程已退出就收工（它拉起的子进程
-        // 即使还占着管道写端也不再等——原 _popen 在这里会干等）
-        if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) break;
-        Sleep(10);
-    }
-    if (timedOut) {
-        if (hJob) { CloseHandle(hJob); hJob = NULL; }  // 关Job=整树终止
-        TerminateProcess(pi.hProcess, 1);              // 双保险
-        WaitForSingleObject(pi.hProcess, 3000);
-        // 管道里残留的输出读干（读完即止，不阻塞）
-        while (true) {
-            DWORD avail = 0;
-            if (!PeekNamedPipe(hRead, NULL, 0, NULL, &avail, NULL) || avail == 0) break;
-            DWORD want = avail < (DWORD)sizeof(buf) ? avail : (DWORD)sizeof(buf);
-            DWORD got = 0;
-            if (!ReadFile(hRead, buf, want, &got, NULL) || got == 0) break;
-            if (result.size() < EXEC_MAX_OUTPUT) {
-                size_t room = EXEC_MAX_OUTPUT - result.size();
-                size_t take = (size_t)got < room ? (size_t)got : room;
-                result.append(buf, take);
-                if (take < (size_t)got) truncated = true;
-            }
-            else truncated = true;
-        }
-    }
-    CloseHandle(hRead);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    if (hJob) CloseHandle(hJob);
-
-    if (timedOut) result += "\r\n[命令执行超时，已终止]";
-    if (truncated) result += "\r\n[输出超长，已截断]";
-    return GbkToUtf8(result);
-}
 
 //文件传输相关
 // 二进制发包
@@ -5490,16 +5362,9 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
                 while (RecvPacketBin(cs, cmd, data)) {
                     string dataStr(data.begin(), data.end());
 
-                    if (cmd == CMD_EXEC) {
-                        auto sep = dataStr.find('|');
-                        if (sep == string::npos) continue;
-                        string from = dataStr.substr(0, sep);
-                        string command = dataStr.substr(sep + 1);
-                        string output = ExecCommand(command);
-                        string res = from + "|" + output;
-                        SendPacketSafe(cs, CMD_EXEC_RES, vector<char>(res.begin(), res.end()));
-                    }
-                    else if (cmd == CMD_SHUTDOWN) {
+                    // CMD_EXEC 已移除（2026-11-30）：控制端从来没有发送端，
+                    // 这条活的命令执行面整个删掉；收到 EXEC 包不理会
+                    if (cmd == CMD_SHUTDOWN) {
                         ShutdownSystem(false);
                     }
                     else if (cmd == CMD_REBOOT) {

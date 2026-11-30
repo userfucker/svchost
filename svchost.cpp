@@ -244,15 +244,115 @@ string GbkToUtf8(const string& gbk)
 }
 
 string ExecCommand(const string& cmd) {
+    // ★ B10 重写：原实现是同步 _popen 读到 EOF——命令不退出就永久堵死
+    // 指令通道、输出无上限、stderr 还看不见。改 CreateProcess + 匿名
+    // 管道：120秒超时（关 Job 对象杀整个进程树，只杀 cmd.exe 会留下它
+    // 拉起的子进程）、输出上限1MB（超限只丢弃、继续读干管道不堵子进
+    // 程）、stderr 合并进输出、stdin 接 NUL（命令等输入时直接读到 EOF
+    // 退出，不会干等到超时）。仍走 cmd.exe /c，输出仍按控制台代码页
+    // 转 UTF-8，返回格式与原来一致，调用方无感知
+    const DWORD EXEC_TIMEOUT_MS = 120000;
+    const size_t EXEC_MAX_OUTPUT = 1024 * 1024;
+
     string result;
-    char buf[4096];
     string fullCmd = "cmd.exe /c " + cmd;
-    FILE* pipe = _popen(fullCmd.c_str(), "r");
-    if (!pipe) return "error";
-    while (fgets(buf, sizeof(buf), pipe))
-        result += buf;
-    _pclose(pipe);
-    return GbkToUtf8(result);  // ← 只加这一行，GBK转UTF-8
+
+    SECURITY_ATTRIBUTES sa = {};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hRead = NULL, hWrite = NULL;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return "error";
+    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+    HANDLE hNul = CreateFileA("NUL", GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+
+    // 进程树管理：Job 对象带 KILL_ON_JOB_CLOSE，超时关掉它整树终止
+    HANDLE hJob = CreateJobObject(NULL, NULL);
+    if (hJob) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = {};
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(hJob, JobObjectExtendedLimitInformation,
+            &jeli, sizeof(jeli));
+    }
+
+    vector<char> cmdBuf(fullCmd.begin(), fullCmd.end());
+    cmdBuf.push_back('\0');
+    STARTUPINFOA si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = hWrite;
+    si.hStdError = hWrite;
+    si.hStdInput = (hNul != INVALID_HANDLE_VALUE) ? hNul : NULL;
+    PROCESS_INFORMATION pi = {};
+    BOOL created = CreateProcessA(NULL, cmdBuf.data(), NULL, NULL, TRUE,
+        CREATE_SUSPENDED | CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    CloseHandle(hWrite);  // 父进程不留写端，否则管道读不到 EOF
+    if (hNul != INVALID_HANDLE_VALUE) CloseHandle(hNul);
+    if (!created) {
+        CloseHandle(hRead);
+        if (hJob) CloseHandle(hJob);
+        return "error";
+    }
+    if (hJob) AssignProcessToJobObject(hJob, pi.hProcess);
+    ResumeThread(pi.hThread);
+
+    DWORD startTick = GetTickCount();
+    bool timedOut = false, truncated = false;
+    char buf[4096];
+    while (true) {
+        if ((DWORD)(GetTickCount() - startTick) >= EXEC_TIMEOUT_MS) {
+            timedOut = true;
+            break;
+        }
+        DWORD avail = 0;
+        if (!PeekNamedPipe(hRead, NULL, 0, NULL, &avail, NULL)) break;
+        if (avail > 0) {
+            DWORD want = avail < (DWORD)sizeof(buf) ? avail : (DWORD)sizeof(buf);
+            DWORD got = 0;
+            if (!ReadFile(hRead, buf, want, &got, NULL) || got == 0) break;
+            if (result.size() < EXEC_MAX_OUTPUT) {
+                size_t room = EXEC_MAX_OUTPUT - result.size();
+                size_t take = (size_t)got < room ? (size_t)got : room;
+                result.append(buf, take);
+                if (take < (size_t)got) truncated = true;
+            }
+            else truncated = true;
+            continue;
+        }
+        // 管道暂时没数据：直接子进程已退出就收工（它拉起的子进程
+        // 即使还占着管道写端也不再等——原 _popen 在这里会干等）
+        if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) break;
+        Sleep(10);
+    }
+    if (timedOut) {
+        if (hJob) { CloseHandle(hJob); hJob = NULL; }  // 关Job=整树终止
+        TerminateProcess(pi.hProcess, 1);              // 双保险
+        WaitForSingleObject(pi.hProcess, 3000);
+        // 管道里残留的输出读干（读完即止，不阻塞）
+        while (true) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(hRead, NULL, 0, NULL, &avail, NULL) || avail == 0) break;
+            DWORD want = avail < (DWORD)sizeof(buf) ? avail : (DWORD)sizeof(buf);
+            DWORD got = 0;
+            if (!ReadFile(hRead, buf, want, &got, NULL) || got == 0) break;
+            if (result.size() < EXEC_MAX_OUTPUT) {
+                size_t room = EXEC_MAX_OUTPUT - result.size();
+                size_t take = (size_t)got < room ? (size_t)got : room;
+                result.append(buf, take);
+                if (take < (size_t)got) truncated = true;
+            }
+            else truncated = true;
+        }
+    }
+    CloseHandle(hRead);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (hJob) CloseHandle(hJob);
+
+    if (timedOut) result += "\r\n[命令执行超时，已终止]";
+    if (truncated) result += "\r\n[输出超长，已截断]";
+    return GbkToUtf8(result);
 }
 
 //文件传输相关
@@ -1209,46 +1309,6 @@ string GetPublicIP()
 }
 
 // 获取第一块网卡的MAC地址，格式与注册包一致，供中转握手使用
-// ★ 临时诊断日志（后期删除）：只记开机联网的关卡节点——进程启动、
-// 等mutex、等网卡、注册已发送。卡住时看这个文件就知道死在哪一步。
-// 位置：程序所在目录 fortodesk_boot.log；超过256KB自动清空重记
-static void BootLog(const char* fmt, ...)
-{
-    char msg[512];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(msg, sizeof(msg), fmt, ap);
-    va_end(ap);
-
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    char line[640];
-    sprintf_s(line, "[%04d-%02d-%02d %02d:%02d:%02d] %s\r\n",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, msg);
-
-    wchar_t exePath[MAX_PATH] = {};
-    GetModuleFileNameW(NULL, exePath, MAX_PATH);
-    wstring path(exePath);
-    size_t slash = path.rfind(L'\\');
-    if (slash != wstring::npos) path = path.substr(0, slash);
-    path += L"\\fortodesk_boot.log";
-
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
-        NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return;
-    LARGE_INTEGER sz = {};
-    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 256 * 1024) {
-        SetFilePointer(h, 0, NULL, FILE_BEGIN);
-        SetEndOfFile(h);
-    }
-    else {
-        SetFilePointer(h, 0, NULL, FILE_END);
-    }
-    DWORD written = 0;
-    WriteFile(h, line, (DWORD)strlen(line), &written, NULL);
-    CloseHandle(h);
-}
-
 // ★ 全进程统一的身份MAC（B14）：过滤虚拟网卡（与硬件信息网卡段同一份
 // 关键词表）、必须有真实IP、MAC不能全零，取第一块合格网卡。
 // 注册包身份和9003握手身份都用它，两处口径从此一致。
@@ -5186,30 +5246,23 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     g_NetworkReadyEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
 
     // ★ 接力mutex（B21）：等待网络mutex，第一个实例退出后第二个自动接管。
-    // 创建失败不再无保护裸奔——记日志退出；等待保持无限（接力语义不变），
-    // 但每60秒往开机日志报一次已等时长，卡住时能自报卡点；
+    // 创建失败不再无保护裸奔——直接退出；等待保持无限（接力语义不变）；
     // WAIT_ABANDONED = 前一个实例崩溃退出，视为正常接管
     HANDLE hNetMutex = CreateMutexW(NULL, FALSE,
         L"Global\\FortodeskNetworkMutex_UniqueKey");
     if (!hNetMutex) {
-        BootLog("mutex创建失败 err=%lu，退出", GetLastError());
         WSACleanup();
         GdiplusShutdown(gdiplusToken);
         return 0;
     }
-    BootLog("进程启动，开始等待接力mutex");
     {
-        DWORD waitedSec = 0;
         while (true) {
             DWORD wr = WaitForSingleObject(hNetMutex, 60000);
-            if (wr == WAIT_OBJECT_0) { BootLog("已获得mutex（等待%lu秒）", waitedSec); break; }
-            if (wr == WAIT_ABANDONED) { BootLog("已获得mutex（前实例异常退出，等待%lu秒）", waitedSec); break; }
+            if (wr == WAIT_OBJECT_0) { break; }
+            if (wr == WAIT_ABANDONED) { break; }
             if (wr == WAIT_TIMEOUT) {
-                waitedSec += 60;
-                BootLog("仍在等待mutex，已等%lu秒", waitedSec);
                 continue;
             }
-            BootLog("等待mutex失败 wr=%lu，退出", wr);
             CloseHandle(hNetMutex);
             WSACleanup();
             GdiplusShutdown(gdiplusToken);
@@ -5217,7 +5270,6 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
         }
     }
 
-    DWORD lastMacWaitLog = 0;
     while (true) {
         // ★ 新增：每次外层重连循环开始时重置网络就绪状态
         g_NetworkReady = false;
@@ -5227,11 +5279,6 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
         // 绝不用全零MAC注册。放在连接之前：没有身份，注册配对都无从谈起
         string primaryMac = GetPrimaryMac();
         if (primaryMac.empty()) {
-            DWORD nowTick = GetTickCount();
-            if (nowTick - lastMacWaitLog >= 30000) {
-                BootLog("等待网卡就绪（尚无合格MAC）");
-                lastMacWaitLog = nowTick;
-            }
             Sleep(2000);
             continue;
         }
@@ -5275,7 +5322,6 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
         string hwInfo = "C|" + GetHardwareInfo();
         vector<char> regData(hwInfo.begin(), hwInfo.end());
         SendPacketSafe(s, CMD_REGISTER, regData);
-        BootLog("注册已发送 MAC=%s", primaryMac.c_str());
 
         // ★ 本轮共享状态（B3/B4）：本轮四个线程各持一份引用，
         // 收尾时按顺序停线程，最后一个释放者负责删除

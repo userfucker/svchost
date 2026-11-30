@@ -3780,16 +3780,16 @@ static bool ParseToDeskCredentials(const wstring& clip, ToDeskInfoData& info)
         codePos = clip.find(wCode);
         codeSkip = wCode.length();
     }
-    if (codePos == wstring::npos) return false;
-
-    size_t codeStart = codePos + codeSkip;
-    size_t codeEnd = clip.find(L'\r', codeStart);
-    if (codeEnd == wstring::npos) codeEnd = clip.find(L'\n', codeStart);
-    if (codeEnd == wstring::npos) codeEnd = clip.length();
-    wstring wDevice = clip.substr(codeStart, codeEnd - codeStart);
-    while (!wDevice.empty() && (wDevice.front() == L' ' || wDevice.front() == L'\t')) wDevice.erase(0, 1);
-    while (!wDevice.empty() && (wDevice.back() == L' ' || wDevice.back() == L'\t')) wDevice.pop_back();
-    info.deviceCode = WideToUtf8(wDevice);
+    if (codePos != wstring::npos) {
+        size_t codeStart = codePos + codeSkip;
+        size_t codeEnd = clip.find(L'\r', codeStart);
+        if (codeEnd == wstring::npos) codeEnd = clip.find(L'\n', codeStart);
+        if (codeEnd == wstring::npos) codeEnd = clip.length();
+        wstring wDevice = clip.substr(codeStart, codeEnd - codeStart);
+        while (!wDevice.empty() && (wDevice.front() == L' ' || wDevice.front() == L'\t')) wDevice.erase(0, 1);
+        while (!wDevice.empty() && (wDevice.back() == L' ' || wDevice.back() == L'\t')) wDevice.pop_back();
+        info.deviceCode = WideToUtf8(wDevice);
+    }
 
     wstring wPass = L"临时密码:";
     size_t passPos = clip.find(wPass);
@@ -3799,16 +3799,68 @@ static bool ParseToDeskCredentials(const wstring& clip, ToDeskInfoData& info)
         passPos = clip.find(wPass);
         passSkip = wPass.length();
     }
-    if (passPos == wstring::npos) return false;
+    if (passPos != wstring::npos) {
+        size_t passStart = passPos + passSkip;
+        size_t passEnd = clip.find(L'\r', passStart);
+        if (passEnd == wstring::npos) passEnd = clip.find(L'\n', passStart);
+        if (passEnd == wstring::npos) passEnd = clip.length();
+        wstring wPwd = clip.substr(passStart, passEnd - passStart);
+        while (!wPwd.empty() && (wPwd.front() == L' ' || wPwd.front() == L'\t')) wPwd.erase(0, 1);
+        while (!wPwd.empty() && (wPwd.back() == L' ' || wPwd.back() == L'\t')) wPwd.pop_back();
+        info.password = WideToUtf8(wPwd);
+    }
 
-    size_t passStart = passPos + passSkip;
-    size_t passEnd = clip.find(L'\r', passStart);
-    if (passEnd == wstring::npos) passEnd = clip.find(L'\n', passStart);
-    if (passEnd == wstring::npos) passEnd = clip.length();
-    wstring wPwd = clip.substr(passStart, passEnd - passStart);
-    while (!wPwd.empty() && (wPwd.front() == L' ' || wPwd.front() == L'\t')) wPwd.erase(0, 1);
-    while (!wPwd.empty() && (wPwd.back() == L' ' || wPwd.back() == L'\t')) wPwd.pop_back();
-    info.password = WideToUtf8(wPwd);
+    if (!info.deviceCode.empty() && !info.password.empty()) return true;
+
+    // —— 第二招：语言无关的结构匹配（英文/德文等版本用） ——
+    // 各语言版的剪贴板版式一致：设备代码和临时密码都在带冒号的行
+    // 里、冒号之后。不看标签文字（语言相关），也不数行号（版式
+    // 微调就会错位），只按值的形状认：冒号后是纯数字（可带空格
+    // 分组）的是设备代码，是字母+数字组合的是临时密码
+    size_t linePos = 0;
+    while (linePos <= clip.length()) {
+        size_t eol = clip.find(L'\n', linePos);
+        wstring line = (eol == wstring::npos)
+            ? clip.substr(linePos) : clip.substr(linePos, eol - linePos);
+        linePos = (eol == wstring::npos) ? clip.length() + 1 : eol + 1;
+
+        if (line.find(L"http") != wstring::npos) continue; // 邀请链接行
+
+        size_t colon = line.find(L':');
+        if (colon == wstring::npos) colon = line.find(L'：');
+        if (colon == wstring::npos) continue;
+
+        wstring tail = line.substr(colon + 1);
+        while (!tail.empty() && (tail.front() == L' ' || tail.front() == L'\t' || tail.front() == L'\r')) tail.erase(0, 1);
+        while (!tail.empty() && (tail.back() == L' ' || tail.back() == L'\t' || tail.back() == L'\r')) tail.pop_back();
+        if (tail.empty()) continue;
+
+        // 设备代码形状：只有数字和分组空格，数字至少 6 个
+        int digits = 0; bool devShape = true;
+        for (wchar_t c : tail) {
+            if (c >= L'0' && c <= L'9') digits++;
+            else if (c == L' ' || c == L'\t') { }
+            else { devShape = false; break; }
+        }
+        if (devShape && digits < 6) devShape = false;
+
+        // 临时密码形状：只有字母和数字，长度 4-16，两样都有
+        bool hasLetter = false, hasDigit = false, pwdShape = true;
+        for (wchar_t c : tail) {
+            if (c >= L'0' && c <= L'9') hasDigit = true;
+            else if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z')) hasLetter = true;
+            else { pwdShape = false; break; }
+        }
+        if (pwdShape && !(hasLetter && hasDigit && tail.length() >= 4 && tail.length() <= 16))
+            pwdShape = false;
+
+        if (info.deviceCode.empty() && devShape)
+            info.deviceCode = WideToUtf8(tail);
+        else if (info.password.empty() && pwdShape)
+            info.password = WideToUtf8(tail);
+
+        if (!info.deviceCode.empty() && !info.password.empty()) break;
+    }
 
     return (!info.deviceCode.empty() && !info.password.empty());
 }

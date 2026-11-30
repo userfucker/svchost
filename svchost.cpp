@@ -2188,11 +2188,26 @@ static int RunCmdWaitExit(const wstring& cmdLine, DWORD timeoutMs)
     return code;
 }
 
-// 计划任务 OneDriveSetup 当前是否存在（以计划任务服务的查询结果为准：退出码 0 = 存在）
+// 计划任务 OneDriveSetup 当前是否存在
+// ★ 不再以 schtasks /query 的退出码为准：某些Win7镜像上 schtasks 的
+// MUI列资源缺失，/query 恒定报“无法加载列资源”、退出码1——任务明明
+// 在也判不存在（实测：添加回查误报失败、卸载误报“原本无”；手动查
+// 两种 /tn 写法结果一样）。改看任务的两个落地信号，任一在即算在：
+// ① TaskCache 的 Tree 索引（计划任务服务自己的登记表，64位视图）
+// ② System32\Tasks 下的任务XML文件
 static bool StartupTaskExists()
 {
-    int rc = RunCmdWaitExit(L"cmd.exe /c schtasks /query /tn \"OneDriveSetup\"", 15000);
-    return rc == 0;
+    HKEY h = NULL;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tree\\OneDriveSetup",
+        0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &h) == ERROR_SUCCESS) {
+        RegCloseKey(h);
+        return true;
+    }
+    wchar_t winDir[MAX_PATH] = {};
+    GetWindowsDirectoryW(winDir, MAX_PATH);
+    wstring taskFile = wstring(winDir) + L"\\System32\\Tasks\\OneDriveSetup";
+    return GetFileAttributesW(taskFile.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 // ★ 回查重试版（添加后确认专用）：Win7的计划任务服务注册新任务有

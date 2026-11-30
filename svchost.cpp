@@ -3810,8 +3810,6 @@ static bool ParseToDeskCredentials(const wstring& clip, ToDeskInfoData& info)
         info.password = WideToUtf8(wPwd);
     }
 
-    if (!info.deviceCode.empty() && !info.password.empty()) return true;
-
     // —— 第二招：语言无关的结构匹配（英文/德文等版本用） ——
     // 各语言版的剪贴板版式一致：设备代码和临时密码都在带冒号的行
     // 里、冒号之后。不看标签文字（语言相关），也不数行号（版式
@@ -3860,6 +3858,14 @@ static bool ParseToDeskCredentials(const wstring& clip, ToDeskInfoData& info)
             info.password = WideToUtf8(tail);
 
         if (!info.deviceCode.empty() && !info.password.empty()) break;
+    }
+
+    // 设备代码去掉分组空格："650 988 467" → "650988467"，方便直接粘贴使用
+    {
+        string dev;
+        for (char c : info.deviceCode)
+            if (c != ' ' && c != '\t') dev += c;
+        info.deviceCode = dev;
     }
 
     return (!info.deviceCode.empty() && !info.password.empty());

@@ -146,7 +146,6 @@ struct RoundShared {
     volatile bool stop = false;
     volatile LONG refs = 1;          // 创建者（主循环）持第一份
     volatile LONG hwBusy = 0;        // 硬件采集防重叠：0=空闲 1=采集中
-    bool fullRegLogged = false;      // 完整注册补报日志只打一次（仅采集线程访问）
     SOCKET sock9000 = INVALID_SOCKET;
 };
 static void RoundAddRef(RoundShared* r) { InterlockedIncrement(&r->refs); }
@@ -1199,7 +1198,7 @@ string GetPublicIP()
 
 // 获取第一块网卡的MAC地址，格式与注册包一致，供中转握手使用
 // ★ 临时诊断日志（后期删除）：只记开机联网的关卡节点——进程启动、
-// 等mutex、等网卡、轻注册、完整注册。卡住时看这个文件就知道死在哪一步。
+// 等mutex、等网卡、注册已发送。卡住时看这个文件就知道死在哪一步。
 // 位置：程序所在目录 fortodesk_boot.log；超过256KB自动清空重记
 static void BootLog(const char* fmt, ...)
 {
@@ -1503,42 +1502,6 @@ string GetHardwareInfo() {
     return info;
 }
 
-// ★ 轻量注册包：只含毫秒级可得的本地数据（CPU/内存/主机名/身份MAC），
-// 开机时先发它上线，完整硬件信息由周期重注册补报——第一次注册不再
-// 堵在磁盘逐个枚举和公网IP查询后面（问题4关卡2）。
-// 身份MAC字段放在最前面：控制台取注册包里第一个"MAC:"作唯一标识
-string BuildLightRegister(const string& mac)
-{
-    string info = "C|MAC:" + mac + "|";
-
-    wchar_t cpuName[256] = {};
-    DWORD sz = sizeof(cpuName);
-    RegGetValueW(HKEY_LOCAL_MACHINE,
-        L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
-        L"ProcessorNameString",
-        RRF_RT_REG_SZ,
-        NULL,
-        cpuName,
-        &sz);
-    info += "CPU:" + WideToUtf8(wstring(cpuName)) + "|";
-
-    MEMORYSTATUSEX mem = {};
-    mem.dwLength = sizeof(mem);
-    GlobalMemoryStatusEx(&mem);
-    char memBuf[64];
-    if (mem.ullTotalPhys >= 1024ULL * 1024 * 1024)
-        sprintf_s(memBuf, "%.2f GB", mem.ullTotalPhys / 1024.0 / 1024 / 1024);
-    else
-        sprintf_s(memBuf, "%llu MB", mem.ullTotalPhys / 1024 / 1024);
-    info += "MEM:" + string(memBuf) + "|";
-
-    wstring wname(256, 0);
-    DWORD mnSz = 256;
-    GetComputerNameW(&wname[0], &mnSz);
-    wname.resize(mnSz);
-    info += "HOST:" + WideToUtf8(wname);
-    return info;
-}
 
 // 判断当前是否运行在 PE 环境
 // 依据：PE 系统盘符通常是 X:，且 X:\Windows\System32\winpe.key 存在
@@ -5152,12 +5115,11 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
         DWORD bytesRet = 0;
         WSAIoctl(s, SIO_KEEPALIVE_VALS, &ka, sizeof(ka), NULL, 0, &bytesRet, NULL, NULL);
 
-        // ★ 先发轻注册立即上线：只带毫秒级本地数据（CPU/内存/主机名/MAC），
-        // 完整硬件信息由心跳线程里的周期采集补报（解耦，问题4关卡2）
-        string lightReg = BuildLightRegister(primaryMac);
-        vector<char> regData(lightReg.begin(), lightReg.end());
+        // 发注册包：跑完一整轮硬件采集再发，信息一包到位（保持原有行为）
+        string hwInfo = "C|" + GetHardwareInfo();
+        vector<char> regData(hwInfo.begin(), hwInfo.end());
         SendPacketSafe(s, CMD_REGISTER, regData);
-        BootLog("轻注册已发送 MAC=%s", primaryMac.c_str());
+        BootLog("注册已发送 MAC=%s", primaryMac.c_str());
 
         // ★ 本轮共享状态（B3/B4）：本轮四个线程各持一份引用，
         // 收尾时按顺序停线程，最后一个释放者负责删除
@@ -5180,7 +5142,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
                 Sleep(500);
                 tickCount++;
 
-                // 每10秒补报一次完整硬件信息（首次注册用的是轻注册）。
+                // 每10秒重发一次完整硬件信息（周期刷新）。
                 // ★ 防重叠（B12）：上一轮采集没结束就跳过本轮，不再堆积
                 // 多个采集线程反复重发；采集线程按值持socket和本轮引用，
                 // 发送前校验本轮未停且仍是当前轮，不会串进下一轮的连接
@@ -5193,10 +5155,6 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
                             if (!r2->stop && g_CurrentRound == r2) {
                                 vector<char> regData(hwInfo.begin(), hwInfo.end());
                                 SendPacketSafe(r2->sock9000, CMD_REGISTER, regData);
-                                if (!r2->fullRegLogged) {
-                                    r2->fullRegLogged = true;
-                                    BootLog("完整硬件信息已补报");
-                                }
                             }
                             InterlockedExchange(&r2->hwBusy, 0);
                             RoundRelease(r2);

@@ -120,6 +120,7 @@ static CRITICAL_SECTION g_dirReadyMapLock;
 #define CMD_GET_STARTUP_LIST     0x39
 #define CMD_GET_STARTUP_LIST_RES 0x3A
 #define CMD_HEARTBEAT_9003 0x3B
+#define CMD_HEARTBEAT_9003_ACK 0x3C  // 控制端对9003心跳的回声（B16）：被控端据此判会话存活
 #define CMD_ADD_STARTUP_NOREG  0x3D  // 只写注册表不复制文件
 #define CMD_GET_TODESK_INFO     0x40
 #define CMD_GET_TODESK_INFO_RES 0x41
@@ -148,6 +149,7 @@ struct RoundShared {
     volatile LONG refs = 1;          // 创建者（主循环）持第一份
     volatile LONG hwBusy = 0;        // 硬件采集防重叠：0=空闲 1=采集中
     SOCKET sock9000 = INVALID_SOCKET;
+    volatile DWORD lastRecv9003Tick = 0;  // B16：9003会话最后收包时刻（配对成功时初始化，指令线程每收一包刷新）
 };
 static void RoundAddRef(RoundShared* r) { InterlockedIncrement(&r->refs); }
 static void RoundRelease(RoundShared* r) { if (InterlockedDecrement(&r->refs) == 0) delete r; }
@@ -4514,11 +4516,42 @@ struct Hb9003Param { SOCKET cs; RoundShared* round; };
 static DWORD WINAPI Hb9003ThreadProc(LPVOID p)
 {
     Hb9003Param* hp = (Hb9003Param*)p;
+    // ★ B16：把本会话socket从登记处摘下并关掉，指令线程的阻塞接收随之
+    // 醒来、走现成的退出→退避→重配流程（与B3收尾同款手法）。先shutdown
+    // 保证阻塞中的recv立即返回，不必等对端有任何动静
+    auto KillSessionSocket = [&]() {
+        SOCKET s = (SOCKET)InterlockedCompareExchangePointer(
+            (PVOID*)&g_CmdSocket, (PVOID)INVALID_SOCKET, (PVOID)hp->cs);
+        if (s == hp->cs) {
+            shutdown(hp->cs, SD_BOTH);
+            closesocket(hp->cs);
+        }
+    };
     while (!hp->round->stop) {
         Sleep(1000); // 9003心跳1秒一包：控制端看门狗3秒无包即判死重配，为实时感知离线
         if (hp->round->stop) break;
+        // ★ B16回声看门狗：控制端每收到一包心跳就回一个ACK，正常每秒
+        // 都有下行包；连续15秒什么都没收到、且socket上连一个待读字节
+        // 都没有 = 会话半开（典型是控制端假死：进程还在、socket还开
+        // 着、就是不读数据——服务器pipe与9000轮次都健康，现成兜底一
+        // 个都够不着它）→ 拆会话重配。待读字节不为零说明对端在发、
+        // 只是本端指令线程忙着处理长命令还没读，不许误杀
+        if (GetTickCount() - hp->round->lastRecv9003Tick > 15000) {
+            u_long pending = 0;
+            ioctlsocket(hp->cs, FIONREAD, &pending);
+            if (pending == 0) {
+                KillSessionSocket();
+                break;
+            }
+        }
         vector<char> empty;
-        if (!SendPacketSafe(hp->cs, CMD_HEARTBEAT_9003, empty)) break;
+        if (!SendPacketSafe(hp->cs, CMD_HEARTBEAT_9003, empty)) {
+            // 发送失败（10秒发送超时已经等过）：会话已无用，同样拆掉。
+            // 旧行为是心跳线程自己默默退出、把僵尸会话留给指令线程
+            // 永远阻塞在接收上，谁也不知道
+            KillSessionSocket();
+            break;
+        }
     }
     RoundRelease(hp->round);
     delete hp;
@@ -5244,6 +5277,8 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
                     continue;
                 }
 
+                // ★ B16：回声看门狗从配对成功这一刻开始计时
+                round->lastRecv9003Tick = GetTickCount();
                 RoundAddRef(round);
                 Hb9003Param* hb9003Param = new Hb9003Param{ cs, round };
                 HANDLE hHb9003Thread = CreateThread(NULL, 0, Hb9003ThreadProc, hb9003Param, 0, NULL);
@@ -5253,6 +5288,8 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
                 vector<char> data;
 
                 while (RecvPacketBin(cs, cmd, data)) {
+                    // ★ B16：任何下行包都刷新存活时刻（回声ACK也算）
+                    round->lastRecv9003Tick = GetTickCount();
                     string dataStr(data.begin(), data.end());
 
                     // CMD_EXEC 已移除（2026-11-30）：控制端从来没有发送端，
@@ -5875,6 +5912,9 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
                     else delete param;
                     }
 
+                    else if (cmd == CMD_HEARTBEAT_9003_ACK) {
+                        // 控制端心跳回声（B16）：存活时刻已在循环头刷新，无动作
+                    }
                     else if (cmd == CMD_HEARTBEAT) {
                         // 忽略
                     }

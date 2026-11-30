@@ -9,6 +9,7 @@
 #include <tlhelp32.h> 
 #include <iphlpapi.h>
 #include <algorithm>
+#include <cstdarg>
 #include <cctype>
 #include <winioctl.h>
 #include <shellapi.h>
@@ -136,6 +137,21 @@ CRITICAL_SECTION g_sendLock;
 // ★ 新增：网络就绪标志，协调9000和9003的启动顺序
 static volatile bool g_NetworkReady = false;
 static volatile SOCKET g_CmdSocket = INVALID_SOCKET;
+
+// ★ 一轮连接的共享状态（B3/B4）：每轮堆上新建，引用计数管理生命期。
+// 本轮的9000心跳/硬件采集/9003指令/9003心跳四个线程各持一份引用，
+// 最后一个释放者负责删除——旧线程绝不会摸到已回收或被下一轮复用的内存。
+// stop 是本轮独立的停止标志，取代旧的跨轮共享复用的 hbRunning。
+struct RoundShared {
+    volatile bool stop = false;
+    volatile LONG refs = 1;          // 创建者（主循环）持第一份
+    volatile LONG hwBusy = 0;        // 硬件采集防重叠：0=空闲 1=采集中
+    bool fullRegLogged = false;      // 完整注册补报日志只打一次（仅采集线程访问）
+    SOCKET sock9000 = INVALID_SOCKET;
+};
+static void RoundAddRef(RoundShared* r) { InterlockedIncrement(&r->refs); }
+static void RoundRelease(RoundShared* r) { if (InterlockedDecrement(&r->refs) == 0) delete r; }
+static RoundShared* volatile g_CurrentRound = NULL;  // 当前轮指针，采集线程发送前校验
 static HANDLE g_NetworkReadyEvent = NULL;
 
 
@@ -1182,46 +1198,99 @@ string GetPublicIP()
 }
 
 // 获取第一块网卡的MAC地址，格式与注册包一致，供中转握手使用
-string GetMacForRelay()
+// ★ 临时诊断日志（后期删除）：只记开机联网的关卡节点——进程启动、
+// 等mutex、等网卡、轻注册、完整注册。卡住时看这个文件就知道死在哪一步。
+// 位置：程序所在目录 fortodesk_boot.log；超过256KB自动清空重记
+static void BootLog(const char* fmt, ...)
+{
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char line[640];
+    sprintf_s(line, "[%04d-%02d-%02d %02d:%02d:%02d] %s\r\n",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, msg);
+
+    wchar_t exePath[MAX_PATH] = {};
+    GetModuleFileNameW(NULL, exePath, MAX_PATH);
+    wstring path(exePath);
+    size_t slash = path.rfind(L'\\');
+    if (slash != wstring::npos) path = path.substr(0, slash);
+    path += L"\\fortodesk_boot.log";
+
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+        NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER sz = {};
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 256 * 1024) {
+        SetFilePointer(h, 0, NULL, FILE_BEGIN);
+        SetEndOfFile(h);
+    }
+    else {
+        SetFilePointer(h, 0, NULL, FILE_END);
+    }
+    DWORD written = 0;
+    WriteFile(h, line, (DWORD)strlen(line), &written, NULL);
+    CloseHandle(h);
+}
+
+// ★ 全进程统一的身份MAC（B14）：过滤虚拟网卡（与硬件信息网卡段同一份
+// 关键词表）、必须有真实IP、MAC不能全零，取第一块合格网卡。
+// 注册包身份和9003握手身份都用它，两处口径从此一致。
+// 取不到合格网卡返回空串——调用方必须等待重试，绝不用全零MAC注册
+string GetPrimaryMac()
 {
     IP_ADAPTER_INFO adapterInfo[32];
     DWORD bufLen = sizeof(adapterInfo);
     if (GetAdaptersInfo(adapterInfo, &bufLen) != ERROR_SUCCESS)
-        return "00:00:00:00:00:00";
+        return "";
 
-    // ★ 第一优先：有真实IP的以太网或无线网卡
-    PIP_ADAPTER_INFO adapter = adapterInfo;
-    while (adapter) {
-        if (adapter->Type == MIB_IF_TYPE_ETHERNET ||
-            adapter->Type == IF_TYPE_IEEE80211) {
-            string ip = adapter->IpAddressList.IpAddress.String;
-            if (ip != "0.0.0.0") {  // ★ 必须有真实IP
-                char mac[32];
-                sprintf_s(mac, "%02X-%02X-%02X-%02X-%02X-%02X",
-                    adapter->Address[0], adapter->Address[1],
-                    adapter->Address[2], adapter->Address[3],
-                    adapter->Address[4], adapter->Address[5]);
-                return string(mac);
-            }
-        }
-        adapter = adapter->Next;
-    }
+    for (PIP_ADAPTER_INFO adapter = adapterInfo; adapter; adapter = adapter->Next) {
+        if (adapter->Type != MIB_IF_TYPE_ETHERNET &&
+            adapter->Type != IF_TYPE_IEEE80211)
+            continue;
 
-    // ★ 兜底：取第一块以太网或无线网卡（不管有没有IP）
-    adapter = adapterInfo;
-    while (adapter) {
-        if (adapter->Type == MIB_IF_TYPE_ETHERNET ||
-            adapter->Type == IF_TYPE_IEEE80211) {
-            char mac[32];
-            sprintf_s(mac, "%02X-%02X-%02X-%02X-%02X-%02X",
-                adapter->Address[0], adapter->Address[1],
-                adapter->Address[2], adapter->Address[3],
-                adapter->Address[4], adapter->Address[5]);
-            return string(mac);
-        }
-        adapter = adapter->Next;
+        string descLower = adapter->Description;
+        transform(descLower.begin(), descLower.end(), descLower.begin(), ::tolower);
+        if (descLower.find("vmware") != string::npos ||
+            descLower.find("virtualbox") != string::npos ||
+            descLower.find("hyper-v") != string::npos ||
+            descLower.find("bluetooth") != string::npos ||
+            descLower.find("wi-fi direct") != string::npos ||
+            descLower.find("tap") != string::npos ||
+            descLower.find("vpn") != string::npos ||
+            descLower.find("loopback") != string::npos ||
+            descLower.find("virtual") != string::npos)
+            continue;
+
+        string ip = adapter->IpAddressList.IpAddress.String;
+        if (ip.empty() || ip == "0.0.0.0") continue;
+
+        bool allZero = true;
+        for (int i = 0; i < 6; i++)
+            if (adapter->Address[i] != 0) { allZero = false; break; }
+        if (allZero) continue;
+
+        char mac[32];
+        sprintf_s(mac, "%02X-%02X-%02X-%02X-%02X-%02X",
+            adapter->Address[0], adapter->Address[1],
+            adapter->Address[2], adapter->Address[3],
+            adapter->Address[4], adapter->Address[5]);
+        return string(mac);
     }
-    return "00:00:00:00:00:00";
+    return "";
+}
+
+string GetMacForRelay()
+{
+    // 身份口径统一走 GetPrimaryMac；仅在实在取不到时保留全零兜底，
+    // 供文件通道等次级路径不至于拼不出握手串（主注册路径不走这里）
+    string mac = GetPrimaryMac();
+    return mac.empty() ? "00:00:00:00:00:00" : mac;
 }
 //判断pe环境
 bool IsRunningInPE()
@@ -1426,6 +1495,43 @@ string GetHardwareInfo() {
         }
     }
     // 机器名
+    wstring wname(256, 0);
+    DWORD mnSz = 256;
+    GetComputerNameW(&wname[0], &mnSz);
+    wname.resize(mnSz);
+    info += "HOST:" + WideToUtf8(wname);
+    return info;
+}
+
+// ★ 轻量注册包：只含毫秒级可得的本地数据（CPU/内存/主机名/身份MAC），
+// 开机时先发它上线，完整硬件信息由周期重注册补报——第一次注册不再
+// 堵在磁盘逐个枚举和公网IP查询后面（问题4关卡2）。
+// 身份MAC字段放在最前面：控制台取注册包里第一个"MAC:"作唯一标识
+string BuildLightRegister(const string& mac)
+{
+    string info = "C|MAC:" + mac + "|";
+
+    wchar_t cpuName[256] = {};
+    DWORD sz = sizeof(cpuName);
+    RegGetValueW(HKEY_LOCAL_MACHINE,
+        L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+        L"ProcessorNameString",
+        RRF_RT_REG_SZ,
+        NULL,
+        cpuName,
+        &sz);
+    info += "CPU:" + WideToUtf8(wstring(cpuName)) + "|";
+
+    MEMORYSTATUSEX mem = {};
+    mem.dwLength = sizeof(mem);
+    GlobalMemoryStatusEx(&mem);
+    char memBuf[64];
+    if (mem.ullTotalPhys >= 1024ULL * 1024 * 1024)
+        sprintf_s(memBuf, "%.2f GB", mem.ullTotalPhys / 1024.0 / 1024 / 1024);
+    else
+        sprintf_s(memBuf, "%llu MB", mem.ullTotalPhys / 1024 / 1024);
+    info += "MEM:" + string(memBuf) + "|";
+
     wstring wname(256, 0);
     DWORD mnSz = 256;
     GetComputerNameW(&wname[0], &mnSz);
@@ -4456,17 +4562,18 @@ void SendDirToCtrl(SOCKET mainSock, const string& dirPathUtf8, const string& dir
 }
 
 // ★ v3新增：9003心跳线程函数（独立静态函数，避免lambda捕获问题）
-struct Hb9003Param { SOCKET cs; volatile bool* pHbRunning; };
+struct Hb9003Param { SOCKET cs; RoundShared* round; };
 
 static DWORD WINAPI Hb9003ThreadProc(LPVOID p)
 {
     Hb9003Param* hp = (Hb9003Param*)p;
-    while (*hp->pHbRunning) {
+    while (!hp->round->stop) {
         Sleep(1000); // 9003心跳1秒一包：控制端看门狗3秒无包即判死重配，为实时感知离线
-        if (!*hp->pHbRunning) break;
+        if (hp->round->stop) break;
         vector<char> empty;
         if (!SendPacketSafe(hp->cs, CMD_HEARTBEAT_9003, empty)) break;
     }
+    RoundRelease(hp->round);
     delete hp;
     return 0;
 }
@@ -4959,13 +5066,31 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     // ★ 新增：创建网络就绪事件（手动重置，初始未触发）
     g_NetworkReadyEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
 
-    // ★ 接力：等待网络mutex，第一个实例退出后第二个自动接管
+    // ★ 接力mutex（B21）：等待网络mutex，第一个实例退出后第二个自动接管。
+    // 创建失败不再无保护裸奔——记日志退出；等待保持无限（接力语义不变），
+    // 但每60秒往开机日志报一次已等时长，卡住时能自报卡点；
+    // WAIT_ABANDONED = 前一个实例崩溃退出，视为正常接管
     HANDLE hNetMutex = CreateMutexW(NULL, FALSE,
         L"Global\\FortodeskNetworkMutex_UniqueKey");
-    if (hNetMutex) {
-        DWORD wr = WaitForSingleObject(hNetMutex, INFINITE);
-        // WAIT_OBJECT_0 = 正常拿到，WAIT_ABANDONED = 前一个实例崩溃退出，两种都继续
-        if (wr != WAIT_OBJECT_0 && wr != WAIT_ABANDONED) {
+    if (!hNetMutex) {
+        BootLog("mutex创建失败 err=%lu，退出", GetLastError());
+        WSACleanup();
+        GdiplusShutdown(gdiplusToken);
+        return 0;
+    }
+    BootLog("进程启动，开始等待接力mutex");
+    {
+        DWORD waitedSec = 0;
+        while (true) {
+            DWORD wr = WaitForSingleObject(hNetMutex, 60000);
+            if (wr == WAIT_OBJECT_0) { BootLog("已获得mutex（等待%lu秒）", waitedSec); break; }
+            if (wr == WAIT_ABANDONED) { BootLog("已获得mutex（前实例异常退出，等待%lu秒）", waitedSec); break; }
+            if (wr == WAIT_TIMEOUT) {
+                waitedSec += 60;
+                BootLog("仍在等待mutex，已等%lu秒", waitedSec);
+                continue;
+            }
+            BootLog("等待mutex失败 wr=%lu，退出", wr);
             CloseHandle(hNetMutex);
             WSACleanup();
             GdiplusShutdown(gdiplusToken);
@@ -4973,10 +5098,24 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
         }
     }
 
+    DWORD lastMacWaitLog = 0;
     while (true) {
         // ★ 新增：每次外层重连循环开始时重置网络就绪状态
         g_NetworkReady = false;
         if (g_NetworkReadyEvent) ResetEvent(g_NetworkReadyEvent);
+
+        // ★ 身份MAC关卡（B14）：网卡没就绪（开机时驱动/DHCP未完成）就等，
+        // 绝不用全零MAC注册。放在连接之前：没有身份，注册配对都无从谈起
+        string primaryMac = GetPrimaryMac();
+        if (primaryMac.empty()) {
+            DWORD nowTick = GetTickCount();
+            if (nowTick - lastMacWaitLog >= 30000) {
+                BootLog("等待网卡就绪（尚无合格MAC）");
+                lastMacWaitLog = nowTick;
+            }
+            Sleep(2000);
+            continue;
+        }
 
         // ========== 心跳连接 (9000) ==========
         SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
@@ -5013,49 +5152,71 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
         DWORD bytesRet = 0;
         WSAIoctl(s, SIO_KEEPALIVE_VALS, &ka, sizeof(ka), NULL, 0, &bytesRet, NULL, NULL);
 
-        // 发注册包
-        string hwInfo = "C|" + GetHardwareInfo();
-        vector<char> regData(hwInfo.begin(), hwInfo.end());
+        // ★ 先发轻注册立即上线：只带毫秒级本地数据（CPU/内存/主机名/MAC），
+        // 完整硬件信息由心跳线程里的周期采集补报（解耦，问题4关卡2）
+        string lightReg = BuildLightRegister(primaryMac);
+        vector<char> regData(lightReg.begin(), lightReg.end());
         SendPacketSafe(s, CMD_REGISTER, regData);
+        BootLog("轻注册已发送 MAC=%s", primaryMac.c_str());
+
+        // ★ 本轮共享状态（B3/B4）：本轮四个线程各持一份引用，
+        // 收尾时按顺序停线程，最后一个释放者负责删除
+        RoundShared* round = new RoundShared();
+        round->sock9000 = s;
+        g_CurrentRound = round;
 
         // ★ 心跳线程（只发心跳，维护在线表）
-        // 注意：hbRunning 必须在线程启动之前声明
-        volatile bool hbRunning = true;
-
-        struct HbParam { SOCKET* pSock; volatile bool* pRunning; };
-        HbParam* hbParam = new HbParam{ &s, &hbRunning };
+        struct HbParam { RoundShared* round; };
+        RoundAddRef(round);
+        HbParam* hbParam = new HbParam{ round };
 
         HANDLE hHbThread = CreateThread(NULL, 0, [](LPVOID p) -> DWORD {
             HbParam* hp = (HbParam*)p;
+            RoundShared* round = hp->round;
             int tickCount = 0;
             int stableHeartbeatCount = 0;
 
-            while (*hp->pRunning) {
+            while (!round->stop) {
                 Sleep(500);
                 tickCount++;
 
+                // 每10秒补报一次完整硬件信息（首次注册用的是轻注册）。
+                // ★ 防重叠（B12）：上一轮采集没结束就跳过本轮，不再堆积
+                // 多个采集线程反复重发；采集线程按值持socket和本轮引用，
+                // 发送前校验本轮未停且仍是当前轮，不会串进下一轮的连接
                 if (tickCount % 20 == 0) {
-                    SOCKET* pSock = hp->pSock;
-                    HANDLE hHwThread = CreateThread(NULL, 0, [](LPVOID p2) -> DWORD {
-                        SOCKET* ps = (SOCKET*)p2;
-                        string hwInfo = "C|" + GetHardwareInfo();
-                        vector<char> regData(hwInfo.begin(), hwInfo.end());
-                        SendPacketSafe(*ps, CMD_REGISTER, regData);
-                        return 0;
-                        }, pSock, 0, NULL);
-                    if (hHwThread) CloseHandle(hHwThread);
+                    if (InterlockedExchange(&round->hwBusy, 1) == 0) {
+                        RoundAddRef(round);
+                        HANDLE hHwThread = CreateThread(NULL, 0, [](LPVOID p2) -> DWORD {
+                            RoundShared* r2 = (RoundShared*)p2;
+                            string hwInfo = "C|" + GetHardwareInfo();
+                            if (!r2->stop && g_CurrentRound == r2) {
+                                vector<char> regData(hwInfo.begin(), hwInfo.end());
+                                SendPacketSafe(r2->sock9000, CMD_REGISTER, regData);
+                                if (!r2->fullRegLogged) {
+                                    r2->fullRegLogged = true;
+                                    BootLog("完整硬件信息已补报");
+                                }
+                            }
+                            InterlockedExchange(&r2->hwBusy, 0);
+                            RoundRelease(r2);
+                            return 0;
+                            }, round, 0, NULL);
+                        if (hHwThread) CloseHandle(hHwThread);
+                        else { InterlockedExchange(&round->hwBusy, 0); RoundRelease(round); }
+                    }
                 }
 
                 // ★ 心跳发送失败说明连接已死，通知外层退出
                 vector<char> empty;
-                if (!SendPacketSafe(*hp->pSock, CMD_HEARTBEAT, empty)) {
+                if (!SendPacketSafe(round->sock9000, CMD_HEARTBEAT, empty)) {
                     g_NetworkReady = false;
                     stableHeartbeatCount = 0;
                     if (g_NetworkReadyEvent) ResetEvent(g_NetworkReadyEvent);
                     SOCKET cs = (SOCKET)InterlockedCompareExchange(
                         (LONG*)&g_CmdSocket, (LONG)INVALID_SOCKET, (LONG)g_CmdSocket);
                     if (cs != INVALID_SOCKET) closesocket(cs);
-                    *hp->pRunning = false;
+                    round->stop = true;
                     break;
                 }
                 // ★ 新增：连续成功2次心跳后认为网络稳定，唤醒9003线程
@@ -5067,29 +5228,34 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
                     }
                 }
             }
+            RoundRelease(round);
             delete hp;
             return 0;
             }, hbParam, 0, NULL);
+        if (!hHbThread) RoundRelease(round);
 
         // ========== 指令连接 (9003) ==========
         // 独立线程连9003，等控制端来pipe，pipe后进入指令循环
-        struct CmdConnParam { string mac; volatile bool* pHbRunning; };
-        CmdConnParam* cmdParam = new CmdConnParam{ GetMacForRelay(), &hbRunning };
+        struct CmdConnParam { string mac; RoundShared* round; };
+        RoundAddRef(round);
+        CmdConnParam* cmdParam = new CmdConnParam{ primaryMac, round };
 
         HANDLE hCmdThread = CreateThread(NULL, 0, [](LPVOID p) -> DWORD {
             CmdConnParam* cp = (CmdConnParam*)p;
+            RoundShared* round = cp->round;
 
-            while (*cp->pHbRunning) {
+            while (!round->stop) {
                 if (!g_NetworkReady) {
                     if (g_NetworkReadyEvent) {
-                        DWORD waitRet = WaitForSingleObject(g_NetworkReadyEvent, 60000);
-                        if (waitRet != WAIT_OBJECT_0) continue;
+                        // 1秒一片地等就绪事件，本轮收尾时能及时退出
+                        WaitForSingleObject(g_NetworkReadyEvent, 1000);
                     }
                     else {
-                        Sleep(500); continue;
+                        Sleep(500);
                     }
+                    continue;
                 }
-                if (!*cp->pHbRunning) break;
+                if (round->stop) break;
 
                 SOCKET cs = socket(AF_INET, SOCK_STREAM, 0);
                 if (cs == INVALID_SOCKET) { Sleep(500); continue; }
@@ -5141,9 +5307,19 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
                 setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, (char*)&noTo, sizeof(noTo));
                 setsockopt(cs, SOL_SOCKET, SO_SNDTIMEO, (char*)&noTo, sizeof(noTo));
 
-                Hb9003Param* hb9003Param = new Hb9003Param{ cs, cp->pHbRunning };
+                // ★ 本轮已收尾时不再进入指令循环（B3补漏）：收尾方关的是
+                // 它那一刻登记在g_CmdSocket里的socket；本会话若在那之后
+                // 才建成，没人会再来关它，留守就会成僵尸会话
+                if (round->stop) {
+                    InterlockedCompareExchange((LONG*)&g_CmdSocket, (LONG)INVALID_SOCKET, (LONG)cs);
+                    closesocket(cs);
+                    continue;
+                }
+
+                RoundAddRef(round);
+                Hb9003Param* hb9003Param = new Hb9003Param{ cs, round };
                 HANDLE hHb9003Thread = CreateThread(NULL, 0, Hb9003ThreadProc, hb9003Param, 0, NULL);
-                if (hHb9003Thread) CloseHandle(hHb9003Thread);
+                if (!hHb9003Thread) RoundRelease(round);
 
                 unsigned int cmd;
                 vector<char> data;
@@ -5757,8 +5933,14 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
                     }
                 } // end while RecvPacketBin
 
-                // 指令连接断了，2秒后重连9003
+                // 指令连接断了：先回收本会话的9003心跳线程再走退避（B4），
+                // 防止旧心跳线程向已关闭（甚至已被复用）的socket发包
                 closesocket(cs);
+                if (hHb9003Thread) {
+                    WaitForSingleObject(hHb9003Thread, 2000);
+                    CloseHandle(hHb9003Thread);
+                    hHb9003Thread = NULL;
+                }
                 // ★ 新增：清除g_CmdSocket记录（连接已关闭）
                 InterlockedExchange((LONG*)&g_CmdSocket, (LONG)INVALID_SOCKET);
                 {
@@ -5784,15 +5966,20 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
                     // 递增退避级别，上限5（对应16秒），确保超过relay的KeepAlive检测时间（11秒）
                     if (level < 5)
                         InterlockedIncrement(&s_backoffLevel);
-                    Sleep(waitMs);
+                    // 退避睡眠切成200ms小片，本轮停止时及时退出
+                    int sleptMs = 0;
+                    while (sleptMs < waitMs && !round->stop) {
+                        Sleep(200);
+                        sleptMs += 200;
+                    }
                 }
-            } // end while hbRunning
+            } // end while（本轮停止标志）
 
+            RoundRelease(round);
             delete cp;
             return 0;
             }, cmdParam, 0, NULL);
-
-        if (hCmdThread) CloseHandle(hCmdThread);
+        if (!hCmdThread) RoundRelease(round);
 
         // 等待心跳连接(s)断开
         // s只用于发心跳，服务器不会主动发数据过来
@@ -5811,17 +5998,30 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
                     break;
                 }
             }
-            if (!hbRunning) break;  // ★ 心跳线程检测到发送失败，触发退出
+            if (round->stop) break;  // ★ 心跳线程检测到发送失败，触发退出
             Sleep(100);
         }
 
-        // 停止心跳线程
-        hbRunning = false;
-        WaitForSingleObject(hHbThread, 3000);
-        CloseHandle(hHbThread);
+        // ★ 收尾顺序（B3）：先清当前轮指针并置本轮停止标志，再关9003
+        // 把指令线程从阻塞接收里顶出来，等它退出后才关9000、等心跳
+        // 线程退出；本轮共享状态由最后一个释放引用的线程删除
+        g_CurrentRound = NULL;
+        round->stop = true;
+        {
+            SOCKET cs = (SOCKET)InterlockedCompareExchange(
+                (LONG*)&g_CmdSocket, (LONG)INVALID_SOCKET, (LONG)g_CmdSocket);
+            if (cs != INVALID_SOCKET) closesocket(cs);
+        }
+        if (hCmdThread) {
+            WaitForSingleObject(hCmdThread, 3000);
+            CloseHandle(hCmdThread);
+        }
         closesocket(s);
-
-        hbRunning = true;  // ★ 新增：重置标志，供下次外层循环使用
+        if (hHbThread) {
+            WaitForSingleObject(hHbThread, 3000);
+            CloseHandle(hHbThread);
+        }
+        RoundRelease(round);
 
         Sleep(RECONNECT_MS);
     }

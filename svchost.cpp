@@ -3397,7 +3397,7 @@ int GetEncoderClsid(const WCHAR* format, CLSID* pClsid)
 }
 
 // 截图并保存为JPG
-bool CaptureHwndToFile(HWND hwnd, const wstring& savePath)
+bool CaptureHwndToFile(HWND hwnd, const wstring& savePath, ULONG quality = 30)
 {
     int x = 0, y = 0, width, height;
     if (hwnd == NULL) {
@@ -3483,7 +3483,7 @@ bool CaptureHwndToFile(HWND hwnd, const wstring& savePath)
             encoderParams.Parameter[0].Guid = EncoderQuality;
             encoderParams.Parameter[0].Type = EncoderParameterValueTypeLong;
             encoderParams.Parameter[0].NumberOfValues = 1;
-            ULONG quality = 30;
+            // quality 由参数传入：普通截图默认30，全屏截图传100（最高质量）
             encoderParams.Parameter[0].Value = &quality;
             ok = (bmp->Save(savePath.c_str(), &jpgClsid, &encoderParams) == Ok);
         }
@@ -4195,14 +4195,14 @@ string DoOpenToDesk()
     return "OPEN_FAIL|未找到ToDesk精简版，请先下载|" + cpuTag;
 }
 
-// 截全屏，保存到程序根目录，返回文件路径（失败返回空）
+// 截全屏（JPEG质量100，最高），保存到程序根目录，返回文件路径（失败返回空）
 wstring CaptureFullScreen()
 {
     wstring ts = Utf8ToWide(GetTimestamp());
     wstring cacheDir = Utf8ToWide(GetScreenshotCacheDir());
     if (!cacheDir.empty() && cacheDir.back() != L'\\') cacheDir += L'\\';
     wstring savePath = cacheDir + L"fullscreen_" + ts + L".jpg";
-    if (!CaptureHwndToFile(NULL, savePath)) return L"";
+    if (!CaptureHwndToFile(NULL, savePath, 100)) return L"";
     return savePath;
 }
 

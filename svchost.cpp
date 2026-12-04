@@ -3905,7 +3905,8 @@ static string GetToDeskInfoAndScreenshot(wstring& outScreenshotPath)
                 wstring cacheDir = Utf8ToWide(GetScreenshotCacheDir());
                 if (!cacheDir.empty() && cacheDir.back() != L'\\') cacheDir += L'\\';
                 wstring savePath = cacheDir + L"todesk_screenshot_" + ts + L".jpg";
-                if (CaptureHwndToFile(hWnd, savePath))
+                // ★ 改全屏截图：窗口已提到前台，截整屏不再只截窗口（与全屏截图同一形式，huan 2026-12-04）
+                if (CaptureHwndToFile(NULL, savePath))
                     outScreenshotPath = savePath;
             }
             return "SCREENSHOT|获取凭据失败，请查看截图|" + cpuTag;
@@ -4009,7 +4010,8 @@ wstring CaptureToDesk()
     wstring cacheDir = Utf8ToWide(GetScreenshotCacheDir());
     if (!cacheDir.empty() && cacheDir.back() != L'\\') cacheDir += L'\\';
     wstring savePath = cacheDir + L"todesk_" + ts + L".jpg";
-    if (!CaptureHwndToFile(hwnd, savePath)) return L"";
+    // ★ 改全屏截图：窗口已提到前台，截整屏不再只截窗口（与全屏截图同一形式，huan 2026-12-04）
+    if (!CaptureHwndToFile(NULL, savePath)) return L"";
     return savePath;
 }
 

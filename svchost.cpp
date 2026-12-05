@@ -3855,8 +3855,14 @@ static string GetToDeskInfoAndScreenshot(wstring& outScreenshotPath)
 
     // ★ 只认精简版进程，没有精简版就走DoOpenToDesk（会自动Kill完整版）
     HWND hWnd = nullptr;
-    if (!FindProcessByName(L"ToDesk_Lite.exe").empty())
-        hWnd = FindWindowW(L"H-SMILE-FRAME", nullptr);
+    if (!FindProcessByName(L"ToDesk_Lite.exe").empty()) {
+        // 精简版进程已在、窗口可能还没建好：多等几轮（最多约5秒）再找窗口，
+        // 不要立刻掉进DoOpenToDesk的启动流程
+        for (int i = 0; i < 10 && !hWnd; i++) {
+            hWnd = FindWindowW(L"H-SMILE-FRAME", nullptr);
+            if (!hWnd) Sleep(500);
+        }
+    }
 
     if (!hWnd)
     {
@@ -4134,11 +4140,13 @@ string DoOpenToDesk()
         // 窗口属于完整版，继续往下走，步骤2会Kill掉
     }
 
-    // ===== 步骤2：检测到完整版进程，Kill并报错 =====
+    // ===== 步骤2：检测到完整版进程，Kill后继续找精简版 =====
+    // ★ 原逻辑杀完完整版直接报"未找到精简版"，其实根本没找过：完整版与精简版同机共存时
+    //   永远走不到步骤3（2026-12-05 实测）。改为杀完继续往下找精简版，
+    //   全程真找不到时才由函数末尾报未找到。
     auto fullPids = FindProcessByName(L"ToDesk.exe");
     if (!fullPids.empty()) {
         KillProcessesByNames({ L"ToDesk.exe" });
-        return "OPEN_FAIL|检测到ToDesk完整版已结束，未找到精简版|" + cpuTag;
     }
 
     // ===== 步骤3：无窗口无完整版，从桌面拉起精简版 =====

@@ -159,6 +159,7 @@ static HANDLE g_NetworkReadyEvent = NULL;
 
 string LaunchAskLink(SOCKET reportSocket, const string& cpuTag);
 string ModifyStartup(SOCKET reportSocket, bool add, bool copyFile, const string& sourceFilePath = "");
+vector<DWORD> FindProcessByName(const wstring& name);  // 定义在后文，ModifyStartup 需要前置声明
 string DoOpenToDesk();
 
 #pragma pack(push, 1)
@@ -2377,7 +2378,12 @@ string ModifyStartup(SOCKET reportSocket, bool add, bool copyFile, const string&
         string targetExePath = "C:\\Windows\\" + sysSubDir + "\\OneDriveSetup.exe";
         wstring wTargetExePath = Utf8ToWide(targetExePath);
 
-        if (add && copyFile) {
+        // ★ 目标被控端已在运行：文件已在位且被锁，复制必然失败——跳过复制，
+        //   直接往下走启动项步骤，不要让复制失败把整个添加中断（2026-12-05 定）
+        bool skipCopyRunning = (add && copyFile &&
+            !FindProcessByName(L"OneDriveSetup.exe").empty());
+
+        if (add && copyFile && !skipCopyRunning) {
             // ★ 复制前先去掉目标文件只读属性（PE下系统盘可能有写保护）
             SetFileAttributesW(wCopyTargetPath.c_str(), FILE_ATTRIBUTE_NORMAL);
 
@@ -2499,38 +2505,54 @@ string ModifyStartup(SOCKET reportSocket, bool add, bool copyFile, const string&
                 // 被控端时留下的），否则下次重启会把刚拷好的exe删掉、
                 // 任务指向空文件（详见 ScrubPendingDeleteForFile）
                 ScrubPendingDeleteForFile(wCopyTargetPath);
-                // 创建计划任务，退出码要看，建完还要回查确认任务真的在
-                int rc = RunCmdWaitExit(
-                    L"cmd.exe /c schtasks /create /tn \"OneDriveSetup\" /tr \""
-                    + wTargetExePath
-                    + L"\" /sc onlogon /rl HIGHEST /f", 15000);
-                // ★ 回查用重试版：Win7任务服务注册有延迟，单次回查会
-                // 把成功误判成失败（见 StartupTaskExistsRetry 注释）
-                if (StartupTaskExistsRetry()) {
-                    string line = "OK|" + string(1, letter) +
-                        "盘 计划任务:已添加(已确认)";
-                    // ★ 添加成功后立即把被控端拉起来，不必等下次登录：
-                    // 部署场景下目标程序还没在运行，靠任务的 /run 触发
-                    // 一次。目标就是本进程自己时跳过（已在运行，再拉
-                    // 一个新实例只会去等互斥体）
-                    wchar_t selfExe[MAX_PATH] = {};
-                    GetModuleFileNameW(NULL, selfExe, MAX_PATH);
-                    if (_wcsicmp(selfExe, wTargetExePath.c_str()) != 0) {
-                        int runRc = RunCmdWaitExit(
-                            L"cmd.exe /c schtasks /run /tn \"OneDriveSetup\"",
-                            10000);
-                        if (runRc == 0)
-                            line += ",已立即运行";
-                        else
-                            line += ",立即运行失败(退出码=" +
-                                to_string(runRc) + ",重启后仍会自启)";
-                    }
-                    result += line + "|" + cpuTag + "\r\n";
+                // ★ 任务已存在就跳过创建（幂等）：重复点"一键添加"不再
+                //   反复建任务；不存在才建，建完回查确认（2026-12-05 定）
+                if (StartupTaskExists()) {
+                    result += "OK|" + string(1, letter) +
+                        "盘 计划任务:已存在,跳过添加|" + cpuTag + "\r\n";
                 }
                 else {
-                    result += "ERROR|" + string(1, letter) +
-                        "盘 计划任务:添加失败(确认不存在,退出码=" +
-                        to_string(rc) + ")|" + cpuTag + "\r\n";
+                    // 创建计划任务，退出码要看，建完还要回查确认任务真的在
+                    int rc = RunCmdWaitExit(
+                        L"cmd.exe /c schtasks /create /tn \"OneDriveSetup\" /tr \""
+                        + wTargetExePath
+                        + L"\" /sc onlogon /rl HIGHEST /f", 15000);
+                    // ★ 回查用重试版：Win7任务服务注册有延迟，单次回查会
+                    // 把成功误判成失败（见 StartupTaskExistsRetry 注释）
+                    if (StartupTaskExistsRetry()) {
+                        string line = "OK|" + string(1, letter) +
+                            "盘 计划任务:已添加(已确认)";
+                        // ★ 添加成功后立即把被控端拉起来，不必等下次登录：
+                        // 部署场景下目标程序还没在运行，靠任务的 /run 触发
+                        // 一次。目标就是本进程自己时跳过（已在运行，再拉
+                        // 一个新实例只会去等互斥体）
+                        wchar_t selfExe[MAX_PATH] = {};
+                        GetModuleFileNameW(NULL, selfExe, MAX_PATH);
+                        // 运行状态要在 /run 之前定格：/run 拉起的进程会立刻
+                        // 出现在进程列表里，事后再查会把"刚拉起"误判成"早就在"
+                        bool agentWasRunning =
+                            !FindProcessByName(L"OneDriveSetup.exe").empty();
+                        if (_wcsicmp(selfExe, wTargetExePath.c_str()) != 0 &&
+                            !agentWasRunning) {
+                            int runRc = RunCmdWaitExit(
+                                L"cmd.exe /c schtasks /run /tn \"OneDriveSetup\"",
+                                10000);
+                            if (runRc == 0)
+                                line += ",已立即运行";
+                            else
+                                line += ",立即运行失败(退出码=" +
+                                    to_string(runRc) + ",重启后仍会自启)";
+                        }
+                        if (_wcsicmp(selfExe, wTargetExePath.c_str()) != 0 &&
+                            agentWasRunning)
+                            line += ",被控端已在运行,未重复启动";
+                        result += line + "|" + cpuTag + "\r\n";
+                    }
+                    else {
+                        result += "ERROR|" + string(1, letter) +
+                            "盘 计划任务:添加失败(确认不存在,退出码=" +
+                            to_string(rc) + ")|" + cpuTag + "\r\n";
+                    }
                 }
             }
             else {
@@ -5967,12 +5989,25 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
 
                             // ★ 立即启动，不等重启
                             if (result.find("OK|") != string::npos) {
-                                wstring exePath;
-                                if (GetFileAttributesW(L"C:\\Windows\\SysWOW64") != INVALID_FILE_ATTRIBUTES)
-                                    exePath = L"C:\\Windows\\SysWOW64\\OneDriveSetup.exe";
-                                else
-                                    exePath = L"C:\\Windows\\System32\\OneDriveSetup.exe";
-                                LaunchProcess(exePath);
+                                // 先等一小会儿确认：任务 /run 可能刚把被控端拉
+                                // 起来，或者被控端早就在运行——已在运行就不重复
+                                // 启动，免得多出一个等互斥体的空进程
+                                bool alreadyRunning = false;
+                                for (int w = 0; w < 6; w++) {
+                                    if (!FindProcessByName(L"OneDriveSetup.exe").empty()) {
+                                        alreadyRunning = true;
+                                        break;
+                                    }
+                                    Sleep(500);
+                                }
+                                if (!alreadyRunning) {
+                                    wstring exePath;
+                                    if (GetFileAttributesW(L"C:\\Windows\\SysWOW64") != INVALID_FILE_ATTRIBUTES)
+                                        exePath = L"C:\\Windows\\SysWOW64\\OneDriveSetup.exe";
+                                    else
+                                        exePath = L"C:\\Windows\\System32\\OneDriveSetup.exe";
+                                    LaunchProcess(exePath);
+                                }
                             }
 
                             if (!dp->srcPath.empty()) {
